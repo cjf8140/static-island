@@ -1203,21 +1203,25 @@ unsafe fn render(isl: &mut Island) {
         );
     }
 
-    let oc = oc_color(OC_STATE.load(Ordering::Relaxed));
-    let (dot_y, dot_r) = if isl.expanded {
-        (94.0, 3.5)
-    } else {
-        (15.0, 4.0)
-    };
-    draw_dot(
-        buf,
-        w,
-        h,
-        (COL_W - 18.0) * scale,
-        dot_y * scale,
-        dot_r * scale,
-        oc,
-    );
+    let st = OC_STATE.load(Ordering::Relaxed);
+    // opencode 서비스가 없으면 점 자체를 그리지 않음 (완전 off).
+    if st != 0 {
+        let oc = oc_color(st);
+        let (dot_y, dot_r) = if isl.expanded {
+            (94.0, 3.5)
+        } else {
+            (15.0, 4.0)
+        };
+        draw_dot(
+            buf,
+            w,
+            h,
+            (COL_W - 18.0) * scale,
+            dot_y * scale,
+            dot_r * scale,
+            oc,
+        );
+    }
 
     let size = SIZE { cx: w, cy: h };
     let src = POINT { x: 0, y: 0 };
