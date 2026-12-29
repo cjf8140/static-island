@@ -8,11 +8,14 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::io::{Read, Write};
 use std::mem::size_of;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use windows::core::{implement, w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -51,7 +54,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const TIMER_MINUTE: usize = 1;
 const TIMER_SECOND: usize = 2;
+const TIMER_STATUS: usize = 3;
 const WM_TRAY: u32 = WM_APP + 1;
+// opencode traffic light: 0 service off, 1 idle, 2 busy.
+static OC_STATE: AtomicU8 = AtomicU8::new(0);
 // windows 0.58 omits WM_MOUSELEAVE (0x02A3).
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TXT_CENTER: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(
@@ -446,6 +452,7 @@ unsafe fn run() -> Result<()> {
     reconcile();
     add_tray(host_hwnd);
     ensure_autostart();
+    spawn_oc_poller();
 
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
@@ -483,6 +490,8 @@ unsafe fn arm(isl: &Island) {
         let ms = ((60 - sys.wSecond as u32) * 1000 - sys.wMilliseconds as u32).max(15);
         SetTimer(isl.hwnd, TIMER_MINUTE, ms, None);
     }
+    // Keeps the opencode light fresh even in the collapsed pill.
+    SetTimer(isl.hwnd, TIMER_STATUS, 1000, None);
 }
 
 unsafe fn set_expanded(isl: &mut Island, yes: bool) {
@@ -572,6 +581,31 @@ fn fill_band(buf: &mut [u8], w: i32, h: i32, x0: f32, x1: f32, y0: f32, y1: f32)
     }
 }
 
+// AA circle composited over the premultiplied buffer; used for the opencode light.
+fn draw_dot(buf: &mut [u8], w: i32, h: i32, cx: f32, cy: f32, r: f32, rgb: (u8, u8, u8)) {
+    let y0 = (cy - r - 1.0).max(0.0) as i32;
+    let y1 = ((cy + r + 1.0) as i32).min(h);
+    let x0 = (cx - r - 1.0).max(0.0) as i32;
+    let x1 = ((cx + r + 1.0) as i32).min(w);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            let a = (r - d + 0.5).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                continue;
+            }
+            let i = ((y * w + x) * 4) as usize;
+            let inv = 1.0 - a;
+            buf[i] = (rgb.2 as f32 * a + buf[i] as f32 * inv) as u8;
+            buf[i + 1] = (rgb.1 as f32 * a + buf[i + 1] as f32 * inv) as u8;
+            buf[i + 2] = (rgb.0 as f32 * a + buf[i + 2] as f32 * inv) as u8;
+            buf[i + 3] = (255.0 * a + buf[i + 3] as f32 * inv) as u8;
+        }
+    }
+}
+
 fn filetime_ticks(ft: &FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
 }
@@ -628,6 +662,103 @@ fn battery_text(b: Option<(u8, bool)>) -> String {
 
 fn pct(value: Option<u8>) -> String {
     value.map_or_else(|| " --".into(), |v| format!("{:>3}%", v))
+}
+
+fn oc_color(st: u8) -> (u8, u8, u8) {
+    match st {
+        2 => (240, 180, 60), // busy: yellow
+        1 => (88, 214, 131), // idle: green
+        _ => (200, 80, 80),  // service off: red
+    }
+}
+
+// Minimal JSON string-field reader; service.json has flat "key":"value" pairs.
+fn json_str(s: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":\"", key);
+    let i = s.find(&pat)? + pat.len();
+    let rest = &s[i..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b1 = chunk[0] as u32;
+        let b2 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b3 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b1 << 16) | (b2 << 8) | b3;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+// The shared service advertises url + basic-auth password here.
+fn read_service() -> Option<(String, String)> {
+    let base = std::env::var("USERPROFILE").ok()?;
+    let p = Path::new(&base).join(r".local\state\opencode\service.json");
+    let s = std::fs::read_to_string(p).ok()?;
+    Some((json_str(&s, "url")?, json_str(&s, "password")?))
+}
+
+// GET /api/session/active: any "running" entry means the agent is working.
+fn oc_poll(url: &str, pw: &str) -> u8 {
+    let hostport = url.trim_start_matches("http://").trim_end_matches('/');
+    let addr = match hostport
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.next())
+    {
+        Some(a) => a,
+        None => return 0,
+    };
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(1200)) else {
+        return 0;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1200)));
+    let auth = b64(format!("opencode:{}", pw).as_bytes());
+    let req = format!(
+        "GET /api/session/active HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {}\r\nConnection: close\r\n\r\n",
+        hostport, auth
+    );
+    if s.write_all(req.as_bytes()).is_err() {
+        return 0;
+    }
+    let mut buf = String::new();
+    if s.read_to_string(&mut buf).is_err() {
+        return 0;
+    }
+    if !buf.starts_with("HTTP/1.1 200") && !buf.starts_with("HTTP/1.0 200") {
+        return 0;
+    }
+    if buf.contains("\"running\"") {
+        2
+    } else {
+        1
+    }
+}
+
+fn spawn_oc_poller() {
+    std::thread::spawn(|| loop {
+        let st = match read_service() {
+            Some((url, pw)) => oc_poll(&url, &pw),
+            None => 0,
+        };
+        OC_STATE.store(st, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_secs(1));
+    });
 }
 
 fn hdrop_format() -> FORMATETC {
@@ -1072,6 +1203,22 @@ unsafe fn render(isl: &mut Island) {
         );
     }
 
+    let oc = oc_color(OC_STATE.load(Ordering::Relaxed));
+    let (dot_y, dot_r) = if isl.expanded {
+        (94.0, 3.5)
+    } else {
+        (15.0, 4.0)
+    };
+    draw_dot(
+        buf,
+        w,
+        h,
+        (COL_W - 18.0) * scale,
+        dot_y * scale,
+        dot_r * scale,
+        oc,
+    );
+
     let size = SIZE { cx: w, cy: h };
     let src = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION {
@@ -1506,6 +1653,22 @@ mod tests {
         assert_eq!(battery_text(Some((80, false))), " 80%");
         assert_eq!(battery_text(Some((80, true))), " 80%+");
         assert_eq!(battery_text(None), " --");
+    }
+
+    #[test]
+    fn b64_matches_standard() {
+        assert_eq!(b64(b"opencode:test"), "b3BlbmNvZGU6dGVzdA==");
+        assert_eq!(b64(b"a"), "YQ==");
+        assert_eq!(b64(b"ab"), "YWI=");
+        assert_eq!(b64(b"abc"), "YWJj");
+    }
+
+    #[test]
+    fn json_str_reads_service_fields() {
+        let s = r#"{"id":"1f","version":"2.6.7","url":"http://127.0.0.1:28894","password":"p@ss/w+rd"}"#;
+        assert_eq!(json_str(s, "url").as_deref(), Some("http://127.0.0.1:28894"));
+        assert_eq!(json_str(s, "password").as_deref(), Some("p@ss/w+rd"));
+        assert_eq!(json_str(s, "missing"), None);
     }
 
     #[test]
