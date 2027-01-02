@@ -66,14 +66,21 @@ const TXT_CENTER: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(
 const TXT_LEFT: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(
     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_END_ELLIPSIS.0,
 );
+const TXT_RIGHT: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(
+    DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_END_ELLIPSIS.0,
+);
 
 const COL_W: f32 = 180.0;
 const COL_H: f32 = 30.0;
-const EXP_H: f32 = 138.0;
+// 확장 패널은 접힌 필보다 넓게 잡아 통계/버튼/파일 목록을 여유 있게 배치.
+const EXP_W: f32 = 300.0;
+const EXP_H: f32 = 174.0; // 파일 목록 위까지의 확장 헤더 높이
+const EXP_PAD_BOTTOM: f32 = 12.0;
 const RADIUS: f32 = 13.0;
-const ACTION_Y: f32 = 112.0;
-const ROW_Y0: f32 = 134.0;
-const ROW_H: f32 = 18.0;
+const ACTION_Y: f32 = 132.0;
+const ACTION_H: f32 = 28.0;
+const ROW_Y0: f32 = 186.0;
+const ROW_H: f32 = 24.0;
 
 const DOW: [&str; 7] = ["일", "월", "화", "수", "목", "금", "토"];
 
@@ -104,7 +111,7 @@ fn list_rows(isl: &Island, n: usize) -> (usize, bool) {
         return (0, false);
     }
     let logical_h = (isl.mon.bottom - isl.mon.top) as f32 / isl.dpi;
-    let room = (logical_h - 140.0).max(ROW_H);
+    let room = (logical_h - EXP_H - 24.0).max(ROW_H);
     let visible = n.min((room / ROW_H) as usize);
     (visible, n > visible)
 }
@@ -244,16 +251,16 @@ fn same_rect(a: &RECT, b: &RECT) -> bool {
 }
 
 fn window_size(isl: &Island) -> (i32, i32) {
-    let h = if !isl.expanded {
-        COL_H
+    let (lw, lh) = if !isl.expanded {
+        (COL_W, COL_H)
     } else {
         let (visible, more) = list_rows(isl, basket_len());
-        EXP_H + ROW_H * (visible + more as usize) as f32
+        (
+            EXP_W,
+            EXP_H + ROW_H * (visible + more as usize) as f32 + EXP_PAD_BOTTOM,
+        )
     };
-    (
-        (COL_W * isl.dpi).round() as i32,
-        (h * isl.dpi).round() as i32,
-    )
+    ((lw * isl.dpi).round() as i32, (lh * isl.dpi).round() as i32)
 }
 
 fn action_hit(isl: &Island, x: f32, y: f32) -> bool {
@@ -261,7 +268,8 @@ fn action_hit(isl: &Island, x: f32, y: f32) -> bool {
         return false;
     }
     let (lx, ly) = (x / isl.dpi, y / isl.dpi);
-    (14.0..=COL_W - 14.0).contains(&lx) && ((ACTION_Y - 6.0)..=(ACTION_Y + 12.0)).contains(&ly)
+    (24.0..=EXP_W - 24.0).contains(&lx)
+        && ((ACTION_Y - ACTION_H / 2.0)..=(ACTION_Y + ACTION_H / 2.0)).contains(&ly)
 }
 
 fn centered_x(mon: &RECT, w: i32) -> i32 {
@@ -562,21 +570,44 @@ fn inside_shape(x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
     dx * dx + dy * dy <= r * r
 }
 
-// Light band behind a selected row; buffer is premultiplied BGRA and already opaque here.
-fn fill_band(buf: &mut [u8], w: i32, h: i32, x0: f32, x1: f32, y0: f32, y1: f32) {
-    let x0 = x0.max(0.0) as i32;
-    let x1 = x1.min(w as f32) as i32;
-    let y0 = y0.max(0.0) as i32;
-    let y1 = y1.min(h as f32) as i32;
-    for y in y0..y1 {
-        for x in x0..x1 {
+fn in_round_rect(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> bool {
+    if x < x0 || x > x1 || y < y0 || y > y1 {
+        return false;
+    }
+    let cx = x.clamp(x0 + r, x1 - r);
+    let cy = y.clamp(y0 + r, y1 - r);
+    let (dx, dy) = (x - cx, y - cy);
+    dx * dx + dy * dy <= r * r
+}
+
+// Light rounded card behind a button/row; buffer is premultiplied BGRA and opaque here.
+fn fill_card(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    r: f32,
+    add: (u8, u8, u8),
+) {
+    let x0i = x0.max(0.0) as i32;
+    let y0i = y0.max(0.0) as i32;
+    let x1i = x1.min(w as f32).ceil() as i32;
+    let y1i = y1.min(h as f32).ceil() as i32;
+    for y in y0i..y1i {
+        for x in x0i..x1i {
+            if !in_round_rect(x as f32 + 0.5, y as f32 + 0.5, x0, y0, x1, y1, r) {
+                continue;
+            }
             let i = ((y * w + x) * 4) as usize;
             if buf[i + 3] == 0 {
                 continue;
             }
-            buf[i] = buf[i].saturating_add(16);
-            buf[i + 1] = buf[i + 1].saturating_add(18);
-            buf[i + 2] = buf[i + 2].saturating_add(20);
+            buf[i] = buf[i].saturating_add(add.2);
+            buf[i + 1] = buf[i + 1].saturating_add(add.1);
+            buf[i + 2] = buf[i + 2].saturating_add(add.0);
         }
     }
 }
@@ -928,6 +959,7 @@ unsafe fn draw_text(
     left: i32,
     right: i32,
     flags: DRAW_TEXT_FORMAT,
+    radius_px: f32,
 ) {
     let screen = GetDC(None);
     let dc = CreateCompatibleDC(screen);
@@ -985,7 +1017,7 @@ unsafe fn draw_text(
     DrawTextW(dc, &mut txt, &mut rect, flags);
 
     // White text on black: red channel is the coverage mask.
-    let r = RADIUS * (w as f32 / COL_W);
+    let r = radius_px;
     let src = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
     for i in (0..src.len()).step_by(4) {
         let v = src[i + 2];
@@ -1045,20 +1077,22 @@ unsafe fn render(isl: &mut Island) {
 
     let sys = GetLocalTime();
     if isl.expanded {
+        let exp_w = (EXP_W * scale) as i32;
         let hms = format!("{:02}:{:02}:{:02}", sys.wHour, sys.wMinute, sys.wSecond);
         draw_text(
             buf,
             w,
             h,
             "Segoe UI",
-            (24.0 * scale) as i32,
+            (28.0 * scale) as i32,
             600,
             &hms,
-            (36.0 * scale) as i32,
+            (40.0 * scale) as i32,
             (238, 238, 242),
             0,
-            w,
+            exp_w,
             TXT_CENTER,
+            RADIUS * scale,
         );
         let date = format!(
             "{}년 {}월 {}일 ({})",
@@ -1072,16 +1106,45 @@ unsafe fn render(isl: &mut Island) {
             (12.0 * scale) as i32,
             400,
             &date,
-            (64.0 * scale) as i32,
+            (70.0 * scale) as i32,
             (150, 150, 160),
             0,
-            w,
+            exp_w,
             TXT_CENTER,
+            RADIUS * scale,
         );
+        // 오픈코드 상태 알리미: 우상단에 라벨과 점으로 분리해 통계/배터리와 겹치지 않게.
+        let oc_st = OC_STATE.load(Ordering::Relaxed);
+        if oc_st != 0 {
+            draw_text(
+                buf,
+                w,
+                h,
+                "Segoe UI",
+                (9.0 * scale) as i32,
+                400,
+                "opencode",
+                (30.0 * scale) as i32,
+                (130, 130, 142),
+                ((EXP_W - 118.0) * scale) as i32,
+                ((EXP_W - 34.0) * scale) as i32,
+                TXT_RIGHT,
+                RADIUS * scale,
+            );
+            draw_dot(
+                buf,
+                w,
+                h,
+                (EXP_W - 24.0) * scale,
+                30.0 * scale,
+                4.0 * scale,
+                oc_color(oc_st),
+            );
+        }
         let cpu = cpu_sample(isl);
         let ram = ram_percent().map(|v| v as u8);
         let stats = format!(
-            "CPU {}  RAM {}  BAT {}",
+            "CPU {}   RAM {}   BAT {}",
             pct(cpu),
             pct(ram),
             battery_text(battery_state())
@@ -1094,48 +1157,129 @@ unsafe fn render(isl: &mut Island) {
             (10.0 * scale) as i32,
             400,
             &stats,
-            (94.0 * scale) as i32,
-            (140, 140, 150),
+            (98.0 * scale) as i32,
+            (150, 150, 162),
             0,
-            w,
+            exp_w,
             TXT_CENTER,
+            RADIUS * scale,
+        );
+        fill_card(
+            buf,
+            w,
+            h,
+            24.0 * scale,
+            112.0 * scale,
+            (EXP_W - 24.0) * scale,
+            113.0 * scale,
+            0.0,
+            (18, 18, 22),
         );
         // Quick action: cover every screen with black until any key/click.
+        let pressed = matches!(isl.press, Some(Press::Action));
+        let btn_add = if pressed { (46, 46, 50) } else { (24, 24, 28) };
+        fill_card(
+            buf,
+            w,
+            h,
+            24.0 * scale,
+            (ACTION_Y - ACTION_H / 2.0) * scale,
+            (EXP_W - 24.0) * scale,
+            (ACTION_Y + ACTION_H / 2.0) * scale,
+            10.0 * scale,
+            btn_add,
+        );
         draw_text(
             buf,
             w,
             h,
             "Malgun Gothic",
-            (10.0 * scale) as i32,
+            (11.0 * scale) as i32,
             400,
             "● 화면 가리기",
             (ACTION_Y * scale) as i32,
-            (170, 170, 180),
-            (14.0 * scale) as i32,
-            ((COL_W - 14.0) * scale) as i32,
-            TXT_LEFT,
+            (214, 214, 224),
+            (24.0 * scale) as i32,
+            ((EXP_W - 24.0) * scale) as i32,
+            TXT_CENTER,
+            RADIUS * scale,
         );
         if let Ok(basket) = BASKET.lock() {
             let (visible, more) = list_rows(isl, basket.len());
+            draw_text(
+                buf,
+                w,
+                h,
+                "Malgun Gothic",
+                (10.0 * scale) as i32,
+                600,
+                "임시 보관함",
+                (160.0 * scale) as i32,
+                (170, 170, 182),
+                (24.0 * scale) as i32,
+                ((EXP_W - 24.0) * scale) as i32,
+                TXT_LEFT,
+                RADIUS * scale,
+            );
+            if basket.is_empty() {
+                draw_text(
+                    buf,
+                    w,
+                    h,
+                    "Malgun Gothic",
+                    (10.0 * scale) as i32,
+                    400,
+                    "파일을 끌어다 놓으세요",
+                    (180.0 * scale) as i32,
+                    (112, 112, 124),
+                    (24.0 * scale) as i32,
+                    ((EXP_W - 24.0) * scale) as i32,
+                    TXT_CENTER,
+                    RADIUS * scale,
+                );
+            } else {
+                let count = format!("{}개", basket.len());
+                draw_text(
+                    buf,
+                    w,
+                    h,
+                    "Malgun Gothic",
+                    (9.0 * scale) as i32,
+                    400,
+                    &count,
+                    (160.0 * scale) as i32,
+                    (120, 120, 132),
+                    (24.0 * scale) as i32,
+                    ((EXP_W - 24.0) * scale) as i32,
+                    TXT_RIGHT,
+                    RADIUS * scale,
+                );
+            }
             for (i, item) in basket.iter().take(visible).enumerate() {
                 let cy = (ROW_Y0 + ROW_H * i as f32) * scale;
-                if item.selected {
-                    let top = cy - 8.0 * scale;
-                    fill_band(
-                        buf,
-                        w,
-                        h,
-                        10.0 * scale,
-                        (COL_W - 10.0) * scale,
-                        top,
-                        top + 16.0 * scale,
-                    );
-                }
+                let top = cy - (ROW_H / 2.0 - 2.0) * scale;
+                let bottom = cy + (ROW_H / 2.0 - 2.0) * scale;
+                let card_add = if item.selected {
+                    (44, 46, 54)
+                } else {
+                    (18, 19, 23)
+                };
+                fill_card(
+                    buf,
+                    w,
+                    h,
+                    16.0 * scale,
+                    top,
+                    (EXP_W - 16.0) * scale,
+                    bottom,
+                    8.0 * scale,
+                    card_add,
+                );
                 let name = file_name(&item.path);
                 let (tr, tg, tb) = if item.selected {
-                    (238, 238, 244)
+                    (244, 244, 250)
                 } else {
-                    (190, 190, 202)
+                    (198, 198, 210)
                 };
                 draw_text(
                     buf,
@@ -1147,23 +1291,25 @@ unsafe fn render(isl: &mut Island) {
                     &name,
                     cy as i32,
                     (tr, tg, tb),
-                    (14.0 * scale) as i32,
-                    ((COL_W - 26.0) * scale) as i32,
+                    (28.0 * scale) as i32,
+                    ((EXP_W - 48.0) * scale) as i32,
                     TXT_LEFT,
+                    RADIUS * scale,
                 );
                 draw_text(
                     buf,
                     w,
                     h,
                     "Segoe UI",
-                    (11.0 * scale) as i32,
+                    (12.0 * scale) as i32,
                     400,
                     "×",
                     cy as i32,
-                    (130, 130, 142),
-                    ((COL_W - 28.0) * scale) as i32,
-                    ((COL_W - 8.0) * scale) as i32,
+                    (150, 150, 164),
+                    ((EXP_W - 44.0) * scale) as i32,
+                    ((EXP_W - 20.0) * scale) as i32,
                     TXT_CENTER,
+                    RADIUS * scale,
                 );
             }
             if more {
@@ -1179,16 +1325,21 @@ unsafe fn render(isl: &mut Island) {
                     &line,
                     cy as i32,
                     (120, 120, 132),
-                    (14.0 * scale) as i32,
-                    ((COL_W - 14.0) * scale) as i32,
+                    (28.0 * scale) as i32,
+                    ((EXP_W - 24.0) * scale) as i32,
                     TXT_LEFT,
+                    RADIUS * scale,
                 );
             }
         }
     } else {
         let hm = format!("{:02}:{:02}", sys.wHour, sys.wMinute);
-        let bat = battery_text(battery_state());
-        let line = format!("{}   {}", hm, bat);
+        let bat = battery_state();
+        // 배터리 없는 데스크톱에서는 기존처럼 시간만 표시.
+        let line = match bat {
+            Some(_) => format!("{}   {}", hm, battery_text(bat)),
+            None => hm,
+        };
         draw_text(
             buf,
             w,
@@ -1202,27 +1353,25 @@ unsafe fn render(isl: &mut Island) {
             0,
             w,
             TXT_CENTER,
+            RADIUS * scale,
         );
     }
 
-    let st = OC_STATE.load(Ordering::Relaxed);
-    // opencode 서비스가 없으면 점 자체를 그리지 않음 (완전 off).
-    if st != 0 {
-        let oc = oc_color(st);
-        let (dot_y, dot_r) = if isl.expanded {
-            (94.0, 3.5)
-        } else {
-            (15.0, 4.0)
-        };
-        draw_dot(
-            buf,
-            w,
-            h,
-            (COL_W - 18.0) * scale,
-            dot_y * scale,
-            dot_r * scale,
-            oc,
-        );
+    // 접힌 상태에서만 여기서 점을 그림 (확장 시엔 위 우상단에서 라벨과 함께 그림).
+    if !isl.expanded {
+        let st = OC_STATE.load(Ordering::Relaxed);
+        // opencode 서비스가 없으면 점 자체를 그리지 않음 (완전 off).
+        if st != 0 {
+            draw_dot(
+                buf,
+                w,
+                h,
+                (COL_W - 18.0) * scale,
+                15.0 * scale,
+                4.0 * scale,
+                oc_color(st),
+            );
+        }
     }
 
     let size = SIZE { cx: w, cy: h };
@@ -1290,8 +1439,8 @@ fn row_hit(isl: &Island, x: f32, y: f32) -> Option<usize> {
         return None;
     }
     let (lx, ly) = (x / isl.dpi, y / isl.dpi);
-    let top = ROW_Y0 - 9.0;
-    if lx < 8.0 || lx > COL_W - 6.0 || ly < top || ly >= top + ROW_H * visible as f32 {
+    let top = ROW_Y0 - ROW_H / 2.0;
+    if lx < 16.0 || lx > EXP_W - 16.0 || ly < top || ly >= top + ROW_H * visible as f32 {
         return None;
     }
     Some(((ly - top) / ROW_H) as usize)
@@ -1429,7 +1578,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let Some(row) = row_hit(isl, x, y) else {
                     return;
                 };
-                if x / isl.dpi >= COL_W - 26.0 {
+                if x / isl.dpi >= EXP_W - 48.0 {
                     // × removes one item.
                     if let Ok(mut basket) = BASKET.lock() {
                         if row < basket.len() {
