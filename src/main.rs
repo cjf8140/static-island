@@ -439,7 +439,7 @@ unsafe fn create_island(mon: RECT) -> Result<Island> {
     }
     .into();
     let _ = RegisterDragDrop(hwnd, &target);
-    place(&mut isl);
+    place(&isl);
     render(&mut isl);
     arm(&isl);
     Ok(isl)
@@ -454,10 +454,11 @@ fn rect_covers(r: &RECT, mon: &RECT) -> bool {
         && r.bottom >= mon.bottom - t
 }
 
-// True fullscreen windows have no caption/sizing frame and are not maximized.
-// Maximized or frame-bearing windows covering the screen are just large windowed apps.
-fn fullscreen_style(style: u32, zoomed: bool) -> bool {
-    !zoomed && style & (WS_CAPTION.0 | WS_THICKFRAME.0) == 0
+// True fullscreen windows drop the caption and sizing frame. Browsers (Firefox)
+// keep WS_MAXIMIZE while fullscreen, so the maximize flag is not checked.
+// Frame-bearing/maximized windows covering the screen are just large windowed apps.
+fn fullscreen_style(style: u32) -> bool {
+    style & (WS_CAPTION.0 | WS_THICKFRAME.0) == 0
 }
 
 // Per-monitor check: is the foreground app fullscreen on this monitor?
@@ -481,7 +482,7 @@ unsafe fn foreground_fullscreen_on(mon: &RECT) -> bool {
         return false;
     }
     let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
-    if !fullscreen_style(style, IsZoomed(fg).as_bool()) {
+    if !fullscreen_style(style) {
         return false;
     }
     let mut r = RECT::default();
@@ -742,6 +743,7 @@ fn in_round_rect(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> 
 }
 
 // Light rounded card behind a button/row; buffer is premultiplied BGRA and opaque here.
+#[allow(clippy::too_many_arguments)]
 fn fill_card(
     buf: &mut [u8],
     w: i32,
@@ -1579,10 +1581,10 @@ unsafe fn draw_text(
     let _ = DeleteDC(dc);
 }
 
-// Opacity of the plain translucent black background (no blur, no glass texture).
-const GLASS_ALPHA: f32 = 0.92;
-// Flat background color (R, G, B); rendered premultiplied at GLASS_ALPHA.
-const GLASS_RGB: (u8, u8, u8) = (14, 14, 16);
+// Opacity of the plain translucent black background.
+const BG_ALPHA: f32 = 0.92;
+// Flat background color (R, G, B); rendered premultiplied at BG_ALPHA.
+const BG_RGB: (u8, u8, u8) = (14, 14, 16);
 
 unsafe fn render(isl: &mut Island) {
     let (w, h) = window_size(isl);
@@ -1615,12 +1617,12 @@ unsafe fn render(isl: &mut Island) {
             };
             if cov > 0.0 {
                 let i = ((y * w + x) * 4) as usize;
-                let a = (cov * GLASS_ALPHA * 255.0).round() as u8;
+                let a = (cov * BG_ALPHA * 255.0).round() as u8;
                 // UpdateLayeredWindow expects premultiplied BGRA.
                 let premul = |c: u8| -> u8 { ((c as f32 * a as f32) / 255.0).round().min(a as f32) as u8 };
-                buf[i] = premul(GLASS_RGB.2);
-                buf[i + 1] = premul(GLASS_RGB.1);
-                buf[i + 2] = premul(GLASS_RGB.0);
+                buf[i] = premul(BG_RGB.2);
+                buf[i + 1] = premul(BG_RGB.1);
+                buf[i + 2] = premul(BG_RGB.0);
                 buf[i + 3] = a;
             }
         }
@@ -2153,7 +2155,7 @@ fn row_hit(isl: &Island, x: f32, y: f32) -> Option<usize> {
     }
     let (lx, ly) = (x / isl.dpi, y / isl.dpi);
     let top = lay.file_y0 - ROW_H / 2.0;
-    if lx < 16.0 || lx > EXP_W - 16.0 || ly < top || ly >= top + ROW_H * lay.file_visible as f32 {
+    if !(16.0..=EXP_W - 16.0).contains(&lx) || ly < top || ly >= top + ROW_H * lay.file_visible as f32 {
         return None;
     }
     Some(((ly - top) / ROW_H) as usize)
@@ -2169,7 +2171,7 @@ fn text_row_hit(isl: &Island, x: f32, y: f32) -> Option<usize> {
     }
     let (lx, ly) = (x / isl.dpi, y / isl.dpi);
     let top = lay.text_y0 - ROW_H / 2.0;
-    if lx < 16.0 || lx > EXP_W - 16.0 || ly < top || ly >= top + ROW_H * lay.text_visible as f32 {
+    if !(16.0..=EXP_W - 16.0).contains(&lx) || ly < top || ly >= top + ROW_H * lay.text_visible as f32 {
         return None;
     }
     Some(((ly - top) / ROW_H) as usize)
@@ -2683,13 +2685,16 @@ mod tests {
 
     #[test]
     fn fullscreen_style_excludes_windowed_and_maximized() {
-        // Popup, no caption/thickframe, not maximized => fullscreen candidate.
-        assert!(fullscreen_style(WS_POPUP.0, false));
-        // Normal windowed frame and maximized windows never count.
-        assert!(!fullscreen_style(WS_OVERLAPPEDWINDOW.0, false));
-        assert!(!fullscreen_style(WS_POPUP.0 | WS_CAPTION.0, false));
-        assert!(!fullscreen_style(WS_POPUP.0 | WS_THICKFRAME.0, false));
-        assert!(!fullscreen_style(WS_POPUP.0, true));
+        // Popup, no caption/thickframe => fullscreen candidate.
+        assert!(fullscreen_style(WS_POPUP.0));
+        // Observed real browser fullscreen styles: Chrome and Firefox (keeps WS_MAXIMIZE).
+        assert!(fullscreen_style(0x160B_0000));
+        assert!(fullscreen_style(0x170B_0000));
+        // Normal windowed frame and maximized framed windows never count.
+        assert!(!fullscreen_style(WS_OVERLAPPEDWINDOW.0));
+        assert!(!fullscreen_style(WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0));
+        assert!(!fullscreen_style(WS_POPUP.0 | WS_CAPTION.0));
+        assert!(!fullscreen_style(WS_POPUP.0 | WS_THICKFRAME.0));
     }
 
     #[test]
