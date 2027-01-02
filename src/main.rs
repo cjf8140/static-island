@@ -481,6 +481,22 @@ unsafe fn foreground_fullscreen_on(mon: &RECT) -> bool {
     rect_covers(&r, mon)
 }
 
+// True when the cursor is still inside the island's current visible shape.
+unsafe fn cursor_inside(isl: &Island) -> bool {
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_err() {
+        return false;
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(isl.hwnd, &mut rc).is_err() {
+        return false;
+    }
+    let (w, h) = window_size(isl);
+    let lx = (pt.x - rc.left) as f32;
+    let ly = (pt.y - rc.top) as f32;
+    inside_shape(lx, ly, w as f32, h as f32, RADIUS * isl.dpi)
+}
+
 unsafe fn place(isl: &Island) {
     let (w, h) = window_size(isl);
     // HWND_TOPMOST here (not only in CreateWindowExW): at logon the initial topmost bit
@@ -2430,6 +2446,18 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_MOUSELEAVE => {
             with_island(hwnd, |isl| {
+                // Resizing on expand can emit a synthetic leave while the cursor is
+                // still on the panel; keep it open and re-arm tracking in that case.
+                if isl.expanded && cursor_inside(isl) {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    return;
+                }
                 if isl.press.take().is_some() {
                     let _ = ReleaseCapture();
                 }
@@ -2624,6 +2652,26 @@ mod tests {
     fn json_str_unescapes_quotes_and_unicode() {
         let s = r#"{"title":"a \"b\" \u002d \uD55C\uAE00","id":"ses_1"}"#;
         assert_eq!(json_str(s, "title").as_deref(), Some("a \"b\" - 한글"));
+    }
+
+    #[test]
+    fn collapsed_shape_is_inside_expanded_shape() {
+        // Expanded panel must always contain the collapsed pill so expanding never
+        // leaves the cursor outside and triggers a collapse loop.
+        let mut x = 0.0;
+        while x <= COL_W {
+            let mut y = 0.0;
+            while y <= COL_H {
+                if inside_shape(x, y, COL_W, COL_H, RADIUS) {
+                    assert!(
+                        inside_shape(x, y, EXP_W, EXP_H, RADIUS),
+                        "missing expanded coverage at {x},{y}"
+                    );
+                }
+                y += 1.0;
+            }
+            x += 1.0;
+        }
     }
 
     #[test]
