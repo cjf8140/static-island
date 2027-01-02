@@ -13,7 +13,7 @@ use std::mem::size_of;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -1191,6 +1191,7 @@ impl IDataObject_Impl for TextData_Impl {
             let h = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
             let p = GlobalLock(h) as *mut u16;
             if p.is_null() {
+                let _ = GlobalFree(h);
                 return Err(DV_E_FORMATETC.into());
             }
             ptr::copy_nonoverlapping(self.wide.as_ptr(), p, self.wide.len());
@@ -1239,7 +1240,7 @@ impl IDataObject_Impl for TextData_Impl {
         }
         Ok(FmtEnum {
             items: vec![text_format()],
-            pos: 0,
+            pos: AtomicUsize::new(0),
         }
         .into())
     }
@@ -1265,18 +1266,22 @@ impl IDataObject_Impl for TextData_Impl {
 #[implement(IEnumFORMATETC)]
 struct FmtEnum {
     items: Vec<FORMATETC>,
-    pos: usize,
+    // COM methods take &self, so the cursor needs interior mutability.
+    // Without advancing it, callers loop forever re-reading the first format.
+    pos: AtomicUsize,
 }
 
 impl IEnumFORMATETC_Impl for FmtEnum_Impl {
     fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
+        let start = self.pos.load(Ordering::Relaxed);
         let mut n = 0usize;
-        while n < celt as usize && self.pos + n < self.items.len() {
+        while n < celt as usize && start + n < self.items.len() {
             unsafe {
-                *rgelt.add(n) = self.items[self.pos + n];
+                *rgelt.add(n) = self.items[start + n];
             }
             n += 1;
         }
+        self.pos.store(start + n, Ordering::Relaxed);
         if !pceltfetched.is_null() {
             unsafe {
                 *pceltfetched = n as u32;
@@ -1290,22 +1295,26 @@ impl IEnumFORMATETC_Impl for FmtEnum_Impl {
     }
 
     fn Skip(&self, celt: u32) -> Result<()> {
-        let next = self.pos + celt as usize;
+        let start = self.pos.load(Ordering::Relaxed);
+        let next = start.saturating_add(celt as usize);
         if next <= self.items.len() {
+            self.pos.store(next, Ordering::Relaxed);
             Ok(())
         } else {
+            self.pos.store(self.items.len(), Ordering::Relaxed);
             Err(S_FALSE.into())
         }
     }
 
     fn Reset(&self) -> Result<()> {
+        self.pos.store(0, Ordering::Relaxed);
         Ok(())
     }
 
     fn Clone(&self) -> Result<IEnumFORMATETC> {
         Ok(FmtEnum {
             items: self.items.clone(),
-            pos: self.pos,
+            pos: AtomicUsize::new(self.pos.load(Ordering::Relaxed)),
         }
         .into())
     }
@@ -2767,6 +2776,29 @@ mod tests {
         clipboard_add_text("world");
         assert_eq!(*TEXTS.lock().unwrap(), vec!["world", "hello"]);
         TEXTS.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn fmt_enum_advances_resets_and_clones() {
+        unsafe {
+            let e: IEnumFORMATETC = FmtEnum {
+                items: vec![text_format()],
+                pos: AtomicUsize::new(0),
+            }
+            .into();
+            let mut f = [FORMATETC::default()];
+            let mut got = 0u32;
+            assert_eq!(e.Next(&mut f, Some(&mut got)), S_OK);
+            assert_eq!(got, 1);
+            assert_eq!(e.Next(&mut f, Some(&mut got)), S_FALSE);
+            assert_eq!(got, 0);
+            e.Reset().unwrap();
+            assert!(e.Clone().unwrap().Next(&mut f, Some(&mut got)) == S_OK);
+            assert_eq!(got, 1);
+            e.Skip(1).unwrap();
+            assert_eq!(e.Next(&mut f, Some(&mut got)), S_FALSE);
+            assert_eq!(got, 0);
+        }
     }
 
     #[test]
