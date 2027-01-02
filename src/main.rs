@@ -58,6 +58,8 @@ const TIMER_STATUS: usize = 3;
 const WM_TRAY: u32 = WM_APP + 1;
 // opencode traffic light: 0 service off, 1 idle, 2 busy.
 static OC_STATE: AtomicU8 = AtomicU8::new(0);
+// Titles of sessions currently running (shown in the expanded panel).
+static OC_BUSY: Mutex<Vec<String>> = Mutex::new(Vec::new());
 // windows 0.58 omits WM_MOUSELEAVE (0x02A3).
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TXT_CENTER: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(
@@ -74,13 +76,13 @@ const COL_W: f32 = 180.0;
 const COL_H: f32 = 30.0;
 // 확장 패널은 접힌 필보다 넓게 잡아 통계/버튼/파일 목록을 여유 있게 배치.
 const EXP_W: f32 = 300.0;
-const EXP_H: f32 = 174.0; // 파일 목록 위까지의 확장 헤더 높이
+const EXP_H: f32 = 202.0; // 파일 목록 위까지의 확장 헤더 높이
 const EXP_PAD_BOTTOM: f32 = 12.0;
 const RADIUS: f32 = 13.0;
-const ACTION_Y: f32 = 132.0;
+const ACTION_Y: f32 = 140.0;
 const ACTION_H: f32 = 28.0;
-const ROW_Y0: f32 = 186.0;
-const ROW_H: f32 = 24.0;
+const ROW_Y0: f32 = 194.0;
+const ROW_H: f32 = 30.0;
 
 const DOW: [&str; 7] = ["일", "월", "화", "수", "목", "금", "토"];
 
@@ -703,13 +705,53 @@ fn oc_color(st: u8) -> (u8, u8, u8) {
     }
 }
 
-// Minimal JSON string-field reader; service.json has flat "key":"value" pairs.
+// Minimal JSON string-field reader; handles \" \\ and \uXXXX escapes.
 fn json_str(s: &str, key: &str) -> Option<String> {
     let pat = format!("\"{}\":\"", key);
     let i = s.find(&pat)? + pat.len();
-    let rest = &s[i..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let b = s.as_bytes();
+    let mut out = String::new();
+    let mut j = i;
+    while j < b.len() {
+        match b[j] {
+            b'"' => return Some(out),
+            b'\\' if j + 1 < b.len() => {
+                j += 1;
+                let c = b[j];
+                match c {
+                    b'n' => out.push('\n'),
+                    b't' => out.push('\t'),
+                    b'r' => out.push('\r'),
+                    b'u' => {
+                        let hex = s.get(j + 1..j + 5)?;
+                        let mut cp = u32::from_str_radix(hex, 16).ok()?;
+                        j += 4;
+                        // UTF-16 surrogate pair.
+                        if (0xD800..0xDC00).contains(&cp) {
+                            let lo_hex = s.get(j + 3..j + 7)?;
+                            if s.as_bytes().get(j + 1) == Some(&b'\\')
+                                && s.as_bytes().get(j + 2) == Some(&b'u')
+                            {
+                                let lo = u32::from_str_radix(lo_hex, 16).ok()?;
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                j += 6;
+                            }
+                        }
+                        out.push(char::from_u32(cp)?);
+                    }
+                    _ => out.push(c as char),
+                }
+            }
+            _ => {
+                // Copy one UTF-8 char starting at j.
+                let ch = s[j..].chars().next()?;
+                out.push(ch);
+                j += ch.len_utf8() - 1;
+            }
+        }
+        j += 1;
+    }
+    None
 }
 
 fn b64(data: &[u8]) -> String {
@@ -744,50 +786,80 @@ fn read_service() -> Option<(String, String)> {
     Some((json_str(&s, "url")?, json_str(&s, "password")?))
 }
 
-// GET /api/session/active: any "running" entry means the agent is working.
-fn oc_poll(url: &str, pw: &str) -> u8 {
-    let hostport = url.trim_start_matches("http://").trim_end_matches('/');
-    let addr = match hostport
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut a| a.next())
-    {
-        Some(a) => a,
-        None => return 0,
-    };
-    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(1200)) else {
-        return 0;
-    };
+fn oc_get(hostport: &str, auth: &str, path: &str) -> Option<String> {
+    let addr = hostport.to_socket_addrs().ok()?.next()?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_millis(1200)));
-    let auth = b64(format!("opencode:{}", pw).as_bytes());
     let req = format!(
-        "GET /api/session/active HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {}\r\nConnection: close\r\n\r\n",
-        hostport, auth
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {}\r\nConnection: close\r\n\r\n",
+        path, hostport, auth
     );
-    if s.write_all(req.as_bytes()).is_err() {
-        return 0;
-    }
+    s.write_all(req.as_bytes()).ok()?;
     let mut buf = String::new();
-    if s.read_to_string(&mut buf).is_err() {
-        return 0;
-    }
+    s.read_to_string(&mut buf).ok()?;
     if !buf.starts_with("HTTP/1.1 200") && !buf.starts_with("HTTP/1.0 200") {
-        return 0;
+        return None;
     }
-    if buf.contains("\"running\"") {
-        2
-    } else {
-        1
+    Some(buf)
+}
+
+// Active map: {"data":{"ses_x":{"type":"running"}, ...}}.
+fn parse_running_ids(body: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = body;
+    while let Some(i) = rest.find("\"ses_") {
+        let after = &rest[i + 1..];
+        let Some(end) = after.find('"') else { break };
+        let id = &after[..end];
+        let seg_end = after[end..].find("\"ses_").map_or(after.len(), |n| end + n);
+        if after[end..seg_end].contains("\"running\"") {
+            ids.push(id.to_string());
+        }
+        if seg_end == after.len() {
+            break;
+        }
+        // next key's opening quote is at seg_end, so find("\"ses_") matches it.
+        rest = &after[seg_end..];
     }
+    ids
+}
+
+// Returns (state, running session titles). 0 = service off, 1 = idle, 2 = busy.
+fn oc_poll(url: &str, pw: &str) -> (u8, Vec<String>) {
+    let hostport = url.trim_start_matches("http://").trim_end_matches('/');
+    let auth = b64(format!("opencode:{}", pw).as_bytes());
+    let Some(active) = oc_get(hostport, &auth, "/api/session/active") else {
+        return (0, Vec::new());
+    };
+    let ids = parse_running_ids(&active);
+    if ids.is_empty() {
+        return (1, Vec::new());
+    }
+    let sessions = oc_get(hostport, &auth, "/api/session").unwrap_or_default();
+    let titles = ids
+        .iter()
+        .map(|id| {
+            let pat = format!("\"id\":\"{}\"", id);
+            sessions
+                .find(&pat)
+                .and_then(|p| json_str(&sessions[p..], "title"))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| id.clone())
+        })
+        .collect();
+    (2, titles)
 }
 
 fn spawn_oc_poller() {
     std::thread::spawn(|| loop {
-        let st = match read_service() {
+        let (st, titles) = match read_service() {
             Some((url, pw)) => oc_poll(&url, &pw),
-            None => 0,
+            None => (0, Vec::new()),
         };
         OC_STATE.store(st, Ordering::Relaxed);
+        if let Ok(mut busy) = OC_BUSY.lock() {
+            *busy = titles;
+        }
         std::thread::sleep(Duration::from_secs(1));
     });
 }
@@ -1087,7 +1159,7 @@ unsafe fn render(isl: &mut Island) {
             (28.0 * scale) as i32,
             600,
             &hms,
-            (40.0 * scale) as i32,
+            (38.0 * scale) as i32,
             (238, 238, 242),
             0,
             exp_w,
@@ -1106,7 +1178,7 @@ unsafe fn render(isl: &mut Island) {
             (12.0 * scale) as i32,
             400,
             &date,
-            (70.0 * scale) as i32,
+            (68.0 * scale) as i32,
             (150, 150, 160),
             0,
             exp_w,
@@ -1124,7 +1196,7 @@ unsafe fn render(isl: &mut Island) {
                 (9.0 * scale) as i32,
                 400,
                 "opencode",
-                (30.0 * scale) as i32,
+                (28.0 * scale) as i32,
                 (130, 130, 142),
                 ((EXP_W - 118.0) * scale) as i32,
                 ((EXP_W - 34.0) * scale) as i32,
@@ -1136,7 +1208,7 @@ unsafe fn render(isl: &mut Island) {
                 w,
                 h,
                 (EXP_W - 24.0) * scale,
-                30.0 * scale,
+                28.0 * scale,
                 4.0 * scale,
                 oc_color(oc_st),
             );
@@ -1157,21 +1229,44 @@ unsafe fn render(isl: &mut Island) {
             (10.0 * scale) as i32,
             400,
             &stats,
-            (98.0 * scale) as i32,
+            (92.0 * scale) as i32,
             (150, 150, 162),
             0,
             exp_w,
             TXT_CENTER,
             RADIUS * scale,
         );
+        // Which opencode sessions are busy right now (titles may contain Korean).
+        let busy_line = OC_BUSY
+            .lock()
+            .map(|b| b.join(" · "))
+            .unwrap_or_default();
+        if !busy_line.is_empty() {
+            let line = format!("작업 중  {}", busy_line);
+            draw_text(
+                buf,
+                w,
+                h,
+                "Malgun Gothic",
+                (10.0 * scale) as i32,
+                400,
+                &line,
+                (110.0 * scale) as i32,
+                (240, 190, 90),
+                (24.0 * scale) as i32,
+                ((EXP_W - 24.0) * scale) as i32,
+                TXT_CENTER,
+                RADIUS * scale,
+            );
+        }
         fill_card(
             buf,
             w,
             h,
             24.0 * scale,
-            112.0 * scale,
+            122.0 * scale,
             (EXP_W - 24.0) * scale,
-            113.0 * scale,
+            123.0 * scale,
             0.0,
             (18, 18, 22),
         );
@@ -1211,10 +1306,10 @@ unsafe fn render(isl: &mut Island) {
                 w,
                 h,
                 "Malgun Gothic",
-                (10.0 * scale) as i32,
+                (12.0 * scale) as i32,
                 600,
                 "임시 보관함",
-                (160.0 * scale) as i32,
+                (168.0 * scale) as i32,
                 (170, 170, 182),
                 (24.0 * scale) as i32,
                 ((EXP_W - 24.0) * scale) as i32,
@@ -1227,10 +1322,10 @@ unsafe fn render(isl: &mut Island) {
                     w,
                     h,
                     "Malgun Gothic",
-                    (10.0 * scale) as i32,
+                    (11.0 * scale) as i32,
                     400,
                     "파일을 끌어다 놓으세요",
-                    (180.0 * scale) as i32,
+                    (194.0 * scale) as i32,
                     (112, 112, 124),
                     (24.0 * scale) as i32,
                     ((EXP_W - 24.0) * scale) as i32,
@@ -1244,10 +1339,10 @@ unsafe fn render(isl: &mut Island) {
                     w,
                     h,
                     "Malgun Gothic",
-                    (9.0 * scale) as i32,
+                    (10.0 * scale) as i32,
                     400,
                     &count,
-                    (160.0 * scale) as i32,
+                    (168.0 * scale) as i32,
                     (120, 120, 132),
                     (24.0 * scale) as i32,
                     ((EXP_W - 24.0) * scale) as i32,
@@ -1257,8 +1352,8 @@ unsafe fn render(isl: &mut Island) {
             }
             for (i, item) in basket.iter().take(visible).enumerate() {
                 let cy = (ROW_Y0 + ROW_H * i as f32) * scale;
-                let top = cy - (ROW_H / 2.0 - 2.0) * scale;
-                let bottom = cy + (ROW_H / 2.0 - 2.0) * scale;
+                let top = cy - (ROW_H / 2.0 - 3.0) * scale;
+                let bottom = cy + (ROW_H / 2.0 - 3.0) * scale;
                 let card_add = if item.selected {
                     (44, 46, 54)
                 } else {
@@ -1286,13 +1381,13 @@ unsafe fn render(isl: &mut Island) {
                     w,
                     h,
                     "Malgun Gothic",
-                    (10.0 * scale) as i32,
+                    (12.0 * scale) as i32,
                     400,
                     &name,
                     cy as i32,
                     (tr, tg, tb),
-                    (28.0 * scale) as i32,
-                    ((EXP_W - 48.0) * scale) as i32,
+                    (30.0 * scale) as i32,
+                    ((EXP_W - 50.0) * scale) as i32,
                     TXT_LEFT,
                     RADIUS * scale,
                 );
@@ -1301,7 +1396,7 @@ unsafe fn render(isl: &mut Island) {
                     w,
                     h,
                     "Segoe UI",
-                    (12.0 * scale) as i32,
+                    (15.0 * scale) as i32,
                     400,
                     "×",
                     cy as i32,
@@ -1320,12 +1415,12 @@ unsafe fn render(isl: &mut Island) {
                     w,
                     h,
                     "Malgun Gothic",
-                    (9.0 * scale) as i32,
+                    (10.0 * scale) as i32,
                     400,
                     &line,
                     cy as i32,
                     (120, 120, 132),
-                    (28.0 * scale) as i32,
+                    (30.0 * scale) as i32,
                     ((EXP_W - 24.0) * scale) as i32,
                     TXT_LEFT,
                     RADIUS * scale,
@@ -1834,5 +1929,18 @@ mod tests {
         assert!(!inside_shape(0.5, h - 0.5, w, h, r), "bottom corners cut");
         assert!(!inside_shape(90.0, h + 0.1, w, h, r));
         assert!(inside_shape(90.0, h - 0.1, w, h, r));
+    }
+
+    #[test]
+    fn json_str_unescapes_quotes_and_unicode() {
+        let s = r#"{"title":"a \"b\" \u002d \uD55C\uAE00","id":"ses_1"}"#;
+        assert_eq!(json_str(s, "title").as_deref(), Some("a \"b\" - 한글"));
+    }
+
+    #[test]
+    fn running_ids_only_include_running_entries() {
+        let body = r#"{"data":{"ses_a":{"type":"running"},"ses_b":{"type":"idle"},"ses_c":{"type":"running"}}}"#;
+        assert_eq!(parse_running_ids(body), vec!["ses_a", "ses_c"]);
+        assert!(parse_running_ids(r#"{"data":{}}"#).is_empty());
     }
 }
