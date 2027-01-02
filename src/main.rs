@@ -44,7 +44,9 @@ use windows::Win32::System::SystemInformation::{
     GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::System::Threading::{CreateMutexW, GetSystemTimes, ReleaseMutex};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcessId, GetSystemTimes, ReleaseMutex,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -300,6 +302,7 @@ struct Island {
     dpi: f32,
     mon: RECT,
     expanded: bool,
+    hidden: bool,
     press: Option<Press>,
     dib: HBITMAP,
     dcmem: HDC,
@@ -419,6 +422,7 @@ unsafe fn create_island(mon: RECT) -> Result<Island> {
         dpi: GetDpiForWindow(hwnd) as f32 / 96.0,
         mon,
         expanded: false,
+        hidden: false,
         press: None,
         dib: HBITMAP::default(),
         dcmem: HDC::default(),
@@ -439,6 +443,42 @@ unsafe fn create_island(mon: RECT) -> Result<Island> {
     render(&mut isl);
     arm(&isl);
     Ok(isl)
+}
+
+// True when the window rect covers the whole monitor (with a small tolerance).
+fn rect_covers(r: &RECT, mon: &RECT) -> bool {
+    let t = 2;
+    r.left <= mon.left + t
+        && r.top <= mon.top + t
+        && r.right >= mon.right - t
+        && r.bottom >= mon.bottom - t
+}
+
+// Per-monitor check: is the foreground app fullscreen on this monitor?
+unsafe fn foreground_fullscreen_on(mon: &RECT) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() || IsIconic(fg).as_bool() {
+        return false;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(fg, Some(&mut pid));
+    if pid == GetCurrentProcessId() {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(fg, &mut cls) as usize;
+    let class = String::from_utf16_lossy(&cls[..n]);
+    if matches!(
+        class.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return false;
+    }
+    let mut r = RECT::default();
+    if GetWindowRect(fg, &mut r).is_err() {
+        return false;
+    }
+    rect_covers(&r, mon)
 }
 
 unsafe fn place(isl: &Island) {
@@ -483,7 +523,9 @@ unsafe fn reconcile() {
     for isl in host.islands.iter_mut() {
         isl.dpi = GetDpiForWindow(isl.hwnd) as f32 / 96.0;
         isl.expanded = false;
+        isl.hidden = false;
         isl.press = None;
+        let _ = ShowWindow(isl.hwnd, SW_SHOWNOACTIVATE);
         place(isl);
         render(isl);
         arm(isl);
@@ -2399,6 +2441,28 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_TIMER => {
             with_island(hwnd, |isl| {
+                // Hide only on monitors where the foreground app is fullscreen.
+                let covered = foreground_fullscreen_on(&isl.mon);
+                if covered != isl.hidden {
+                    isl.hidden = covered;
+                    if covered {
+                        if isl.expanded {
+                            isl.expanded = false;
+                            isl.cpu_prev = None;
+                        }
+                        isl.press = None;
+                        let _ = ReleaseCapture();
+                        let _ = ShowWindow(isl.hwnd, SW_HIDE);
+                    } else {
+                        let _ = ShowWindow(isl.hwnd, SW_SHOWNOACTIVATE);
+                        place(isl);
+                        render(isl);
+                        arm(isl);
+                    }
+                }
+                if isl.hidden {
+                    return;
+                }
                 // Fullscreen apps / shell transitions can push a window out of the topmost band.
                 let _ = SetWindowPos(
                     isl.hwnd,
@@ -2560,6 +2624,19 @@ mod tests {
     fn json_str_unescapes_quotes_and_unicode() {
         let s = r#"{"title":"a \"b\" \u002d \uD55C\uAE00","id":"ses_1"}"#;
         assert_eq!(json_str(s, "title").as_deref(), Some("a \"b\" - 한글"));
+    }
+
+    #[test]
+    fn fullscreen_cover_is_per_monitor() {
+        let m1 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let full1 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let borderless = RECT { left: -1, top: -1, right: 1921, bottom: 1081 };
+        let windowed = RECT { left: 100, top: 100, right: 1800, bottom: 1000 };
+        assert!(rect_covers(&full1, &m1));
+        assert!(rect_covers(&borderless, &m1));
+        assert!(!rect_covers(&full1, &m2), "other monitor stays visible");
+        assert!(!rect_covers(&windowed, &m1));
     }
 
     #[test]
