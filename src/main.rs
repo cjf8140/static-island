@@ -83,6 +83,7 @@ const ACTION_Y: f32 = 140.0;
 const ACTION_H: f32 = 28.0;
 const ROW_Y0: f32 = 194.0;
 const ROW_H: f32 = 30.0;
+const BUSY_H: f32 = 17.0; // per extra busy-session line
 
 const DOW: [&str; 7] = ["일", "월", "화", "수", "목", "금", "토"];
 
@@ -100,6 +101,12 @@ fn basket_len() -> usize {
     BASKET.lock().map(|b| b.len()).unwrap_or(0)
 }
 
+// Extra expanded-header height beyond the one busy line already reserved.
+fn busy_delta() -> f32 {
+    let n = OC_BUSY.lock().map(|b| b.len()).unwrap_or(0);
+    n.saturating_sub(1) as f32 * BUSY_H
+}
+
 fn file_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -113,7 +120,7 @@ fn list_rows(isl: &Island, n: usize) -> (usize, bool) {
         return (0, false);
     }
     let logical_h = (isl.mon.bottom - isl.mon.top) as f32 / isl.dpi;
-    let room = (logical_h - EXP_H - 24.0).max(ROW_H);
+    let room = (logical_h - EXP_H - busy_delta() - 24.0).max(ROW_H);
     let visible = n.min((room / ROW_H) as usize);
     (visible, n > visible)
 }
@@ -259,7 +266,7 @@ fn window_size(isl: &Island) -> (i32, i32) {
         let (visible, more) = list_rows(isl, basket_len());
         (
             EXP_W,
-            EXP_H + ROW_H * (visible + more as usize) as f32 + EXP_PAD_BOTTOM,
+            EXP_H + busy_delta() + ROW_H * (visible + more as usize) as f32 + EXP_PAD_BOTTOM,
         )
     };
     ((lw * isl.dpi).round() as i32, (lh * isl.dpi).round() as i32)
@@ -270,8 +277,8 @@ fn action_hit(isl: &Island, x: f32, y: f32) -> bool {
         return false;
     }
     let (lx, ly) = (x / isl.dpi, y / isl.dpi);
-    (24.0..=EXP_W - 24.0).contains(&lx)
-        && ((ACTION_Y - ACTION_H / 2.0)..=(ACTION_Y + ACTION_H / 2.0)).contains(&ly)
+    let ay = ACTION_Y + busy_delta();
+    (24.0..=EXP_W - 24.0).contains(&lx) && ((ay - ACTION_H / 2.0)..=(ay + ACTION_H / 2.0)).contains(&ly)
 }
 
 fn centered_x(mon: &RECT, w: i32) -> i32 {
@@ -1236,13 +1243,18 @@ unsafe fn render(isl: &mut Island) {
             TXT_CENTER,
             RADIUS * scale,
         );
-        // Which opencode sessions are busy right now (titles may contain Korean).
-        let busy_line = OC_BUSY
+        // Which opencode sessions are busy right now: one line per session.
+        let busy = OC_BUSY
             .lock()
-            .map(|b| b.join(" · "))
+            .map(|b| b.clone())
             .unwrap_or_default();
-        if !busy_line.is_empty() {
-            let line = format!("작업 중  {}", busy_line);
+        let dy = busy.len().saturating_sub(1) as f32 * BUSY_H;
+        for (i, title) in busy.iter().enumerate() {
+            let line = if i == 0 {
+                format!("작업 중  {}", title)
+            } else {
+                title.clone()
+            };
             draw_text(
                 buf,
                 w,
@@ -1251,7 +1263,7 @@ unsafe fn render(isl: &mut Island) {
                 (10.0 * scale) as i32,
                 400,
                 &line,
-                (110.0 * scale) as i32,
+                ((110.0 + BUSY_H * i as f32) * scale) as i32,
                 (240, 190, 90),
                 (24.0 * scale) as i32,
                 ((EXP_W - 24.0) * scale) as i32,
@@ -1264,23 +1276,24 @@ unsafe fn render(isl: &mut Island) {
             w,
             h,
             24.0 * scale,
-            122.0 * scale,
+            (122.0 + dy) * scale,
             (EXP_W - 24.0) * scale,
-            123.0 * scale,
+            (123.0 + dy) * scale,
             0.0,
             (18, 18, 22),
         );
         // Quick action: cover every screen with black until any key/click.
         let pressed = matches!(isl.press, Some(Press::Action));
         let btn_add = if pressed { (46, 46, 50) } else { (24, 24, 28) };
+        let ay = ACTION_Y + dy;
         fill_card(
             buf,
             w,
             h,
             24.0 * scale,
-            (ACTION_Y - ACTION_H / 2.0) * scale,
+            (ay - ACTION_H / 2.0) * scale,
             (EXP_W - 24.0) * scale,
-            (ACTION_Y + ACTION_H / 2.0) * scale,
+            (ay + ACTION_H / 2.0) * scale,
             10.0 * scale,
             btn_add,
         );
@@ -1292,7 +1305,7 @@ unsafe fn render(isl: &mut Island) {
             (11.0 * scale) as i32,
             400,
             "● 화면 가리기",
-            (ACTION_Y * scale) as i32,
+            (ay * scale) as i32,
             (214, 214, 224),
             (24.0 * scale) as i32,
             ((EXP_W - 24.0) * scale) as i32,
@@ -1309,7 +1322,7 @@ unsafe fn render(isl: &mut Island) {
                 (12.0 * scale) as i32,
                 600,
                 "임시 보관함",
-                (168.0 * scale) as i32,
+                ((168.0 + dy) * scale) as i32,
                 (170, 170, 182),
                 (24.0 * scale) as i32,
                 ((EXP_W - 24.0) * scale) as i32,
@@ -1325,7 +1338,7 @@ unsafe fn render(isl: &mut Island) {
                     (11.0 * scale) as i32,
                     400,
                     "파일을 끌어다 놓으세요",
-                    (194.0 * scale) as i32,
+                    ((ROW_Y0 + dy) * scale) as i32,
                     (112, 112, 124),
                     (24.0 * scale) as i32,
                     ((EXP_W - 24.0) * scale) as i32,
@@ -1342,7 +1355,7 @@ unsafe fn render(isl: &mut Island) {
                     (10.0 * scale) as i32,
                     400,
                     &count,
-                    (168.0 * scale) as i32,
+                    ((168.0 + dy) * scale) as i32,
                     (120, 120, 132),
                     (24.0 * scale) as i32,
                     ((EXP_W - 24.0) * scale) as i32,
@@ -1351,7 +1364,7 @@ unsafe fn render(isl: &mut Island) {
                 );
             }
             for (i, item) in basket.iter().take(visible).enumerate() {
-                let cy = (ROW_Y0 + ROW_H * i as f32) * scale;
+                let cy = (ROW_Y0 + dy + ROW_H * i as f32) * scale;
                 let top = cy - (ROW_H / 2.0 - 3.0) * scale;
                 let bottom = cy + (ROW_H / 2.0 - 3.0) * scale;
                 let card_add = if item.selected {
@@ -1408,7 +1421,7 @@ unsafe fn render(isl: &mut Island) {
                 );
             }
             if more {
-                let cy = (ROW_Y0 + ROW_H * visible as f32) * scale;
+                let cy = (ROW_Y0 + dy + ROW_H * visible as f32) * scale;
                 let line = format!("+{}개 더", basket.len() - visible);
                 draw_text(
                     buf,
@@ -1534,7 +1547,7 @@ fn row_hit(isl: &Island, x: f32, y: f32) -> Option<usize> {
         return None;
     }
     let (lx, ly) = (x / isl.dpi, y / isl.dpi);
-    let top = ROW_Y0 - ROW_H / 2.0;
+    let top = ROW_Y0 + busy_delta() - ROW_H / 2.0;
     if lx < 16.0 || lx > EXP_W - 16.0 || ly < top || ly >= top + ROW_H * visible as f32 {
         return None;
     }

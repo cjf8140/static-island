@@ -28,7 +28,7 @@ cargo run --release
 - 마우스를 올리면 확장: 300px 넓은 패널에 초 단위 시계 + 날짜/요일 + 오픈코드 상태(우상단 라벨+점) + 시스템 통계 + 파일 임시 보관함
 - 통계: `CPU`(`GetSystemTimes` 델타), `RAM`(`GlobalMemoryStatusEx`), `BAT`(`GetSystemPowerStatus`)
 - 오픈코드 상태등: 서비스가 켜져 있을 때만 표시(유휴=초록, 작업중=노랑). 없으면 점 자체를 그리지 않음
-- 확장 시 작업 중인 opencode 세션 제목 표시 (`/api/session/active` + `/api/session`)
+- 확장 시 작업 중인 opencode 세션 제목을 세션당 한 줄씩 표시 (`/api/session/active` + `/api/session`). 줄 수만큼 패널이 늘어남
 - 임시 보관함 행 높이 30px, 파일명 12px로 확대
 - 파일 드롭: OLE `IDropTarget` / `RegisterDragDrop`. 끌어오는 동안 확장되고, 놓으면 경로만 보관 (중복 무시)
 - 바스켓: 파일명 목록. 줄을 클릭하면 선택(하이라이트), 오른쪽 `×`는 그 항목만 제거
