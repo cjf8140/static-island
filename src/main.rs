@@ -1579,52 +1579,10 @@ unsafe fn draw_text(
     let _ = DeleteDC(dc);
 }
 
-// Overall opacity of the translucent glass (no blur, wallpaper shows through).
-const GLASS_ALPHA: f32 = 0.85;
-
-// Fake black smoked-glass fill: near-black gradient with a faint cool tint,
-// top gloss, soft center glow, diagonal specular band, bottom bounce light,
-// bright rim on anti-aliased edges and a touch of noise.
-fn glass_color(x: i32, y: i32, w: i32, h: i32, cov: f32) -> (u8, u8, u8) {
-    let fx = x as f32 / w.max(1) as f32;
-    let fy = y as f32 / h.max(1) as f32;
-    let mut r = 26.0 + (9.0 - 26.0) * fy;
-    let mut g = 27.0 + (10.0 - 27.0) * fy;
-    let mut b = 30.0 + (12.0 - 30.0) * fy;
-    let gloss = (1.0 - fy / 0.42).max(0.0).powi(2) * 20.0;
-    r += gloss * 0.95;
-    g += gloss * 0.97;
-    b += gloss;
-    let dx = (fx - 0.5) * 1.7;
-    let dy = fy - 0.16;
-    let glow = (1.0 - (dx * dx + dy * dy).sqrt() / 0.75)
-        .max(0.0)
-        .powi(2)
-        * 10.0;
-    r += glow * 0.85;
-    g += glow * 0.92;
-    b += glow;
-    let t = fx * 0.55 + fy * 0.9;
-    let band = (1.0 - (t - 0.30).abs() / 0.16).max(0.0).powi(2) * 12.0;
-    r += band * 0.92;
-    g += band * 0.96;
-    b += band;
-    // Faint light bouncing up from the bottom edge.
-    let bounce = ((fy - 0.80) / 0.20).clamp(0.0, 1.0).powi(2) * 8.0;
-    r += bounce * 0.9;
-    g += bounce * 0.95;
-    b += bounce;
-    let rim = (1.0 - cov) * 120.0;
-    r += rim * 0.94;
-    g += rim * 0.97;
-    b += rim;
-    let n = (((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) % 3) as f32 - 1.0;
-    (
-        (r + n).clamp(0.0, 255.0) as u8,
-        (g + n).clamp(0.0, 255.0) as u8,
-        (b + n).clamp(0.0, 255.0) as u8,
-    )
-}
+// Opacity of the plain translucent black background (no blur, no glass texture).
+const GLASS_ALPHA: f32 = 0.92;
+// Flat background color (R, G, B); rendered premultiplied at GLASS_ALPHA.
+const GLASS_RGB: (u8, u8, u8) = (14, 14, 16);
 
 unsafe fn render(isl: &mut Island) {
     let (w, h) = window_size(isl);
@@ -1657,13 +1615,12 @@ unsafe fn render(isl: &mut Island) {
             };
             if cov > 0.0 {
                 let i = ((y * w + x) * 4) as usize;
-                let (gr, gg, gb) = glass_color(x, y, w, h, cov);
                 let a = (cov * GLASS_ALPHA * 255.0).round() as u8;
                 // UpdateLayeredWindow expects premultiplied BGRA.
                 let premul = |c: u8| -> u8 { ((c as f32 * a as f32) / 255.0).round().min(a as f32) as u8 };
-                buf[i] = premul(gb);
-                buf[i + 1] = premul(gg);
-                buf[i + 2] = premul(gr);
+                buf[i] = premul(GLASS_RGB.2);
+                buf[i + 1] = premul(GLASS_RGB.1);
+                buf[i + 2] = premul(GLASS_RGB.0);
                 buf[i + 3] = a;
             }
         }
@@ -2733,18 +2690,6 @@ mod tests {
         assert!(!fullscreen_style(WS_POPUP.0 | WS_CAPTION.0, false));
         assert!(!fullscreen_style(WS_POPUP.0 | WS_THICKFRAME.0, false));
         assert!(!fullscreen_style(WS_POPUP.0, true));
-    }
-
-    #[test]
-    fn glass_color_is_deterministic_and_stays_in_range() {
-        let a = glass_color(10, 5, 300, 200, 1.0);
-        assert_eq!(a, glass_color(10, 5, 300, 200, 1.0));
-        for y in (0..200).step_by(17) {
-            for x in (0..300).step_by(23) {
-                let (r, g, b) = glass_color(x, y, 300, 200, 1.0);
-                assert!(b >= g && g >= r, "slate tint should hold: {r},{g},{b}");
-            }
-        }
     }
 
     #[test]
