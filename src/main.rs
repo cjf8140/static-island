@@ -454,6 +454,12 @@ fn rect_covers(r: &RECT, mon: &RECT) -> bool {
         && r.bottom >= mon.bottom - t
 }
 
+// True fullscreen windows have no caption/sizing frame and are not maximized.
+// Maximized or frame-bearing windows covering the screen are just large windowed apps.
+fn fullscreen_style(style: u32, zoomed: bool) -> bool {
+    !zoomed && style & (WS_CAPTION.0 | WS_THICKFRAME.0) == 0
+}
+
 // Per-monitor check: is the foreground app fullscreen on this monitor?
 unsafe fn foreground_fullscreen_on(mon: &RECT) -> bool {
     let fg = GetForegroundWindow();
@@ -472,6 +478,10 @@ unsafe fn foreground_fullscreen_on(mon: &RECT) -> bool {
         class.as_str(),
         "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
     ) {
+        return false;
+    }
+    let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+    if !fullscreen_style(style, IsZoomed(fg).as_bool()) {
         return false;
     }
     let mut r = RECT::default();
@@ -1567,6 +1577,44 @@ unsafe fn draw_text(
     let _ = DeleteDC(dc);
 }
 
+// Fake liquid-glass fill: slate gradient, top gloss, center glow, diagonal
+// specular band, bright rim on anti-aliased edges and a touch of noise.
+fn glass_color(x: i32, y: i32, w: i32, h: i32, hits: u32) -> (u8, u8, u8) {
+    let fx = x as f32 / w.max(1) as f32;
+    let fy = y as f32 / h.max(1) as f32;
+    let mut r = 40.0 + (18.0 - 40.0) * fy;
+    let mut g = 44.0 + (21.0 - 44.0) * fy;
+    let mut b = 58.0 + (29.0 - 58.0) * fy;
+    let gloss = (1.0 - fy / 0.42).max(0.0).powi(2) * 22.0;
+    r += gloss * 0.85;
+    g += gloss * 0.92;
+    b += gloss;
+    let dx = (fx - 0.5) * 1.7;
+    let dy = fy - 0.16;
+    let glow = (1.0 - (dx * dx + dy * dy).sqrt() / 0.75)
+        .max(0.0)
+        .powi(2)
+        * 14.0;
+    r += glow * 0.5;
+    g += glow * 0.8;
+    b += glow;
+    let t = fx * 0.55 + fy * 0.9;
+    let band = (1.0 - (t - 0.30).abs() / 0.16).max(0.0).powi(2) * 10.0;
+    r += band * 0.8;
+    g += band * 0.9;
+    b += band;
+    let rim = (16 - hits) as f32 / 16.0 * 60.0;
+    r += rim * 0.9;
+    g += rim * 0.95;
+    b += rim;
+    let n = (((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) % 3) as f32 - 1.0;
+    (
+        (r + n).clamp(0.0, 255.0) as u8,
+        (g + n).clamp(0.0, 255.0) as u8,
+        (b + n).clamp(0.0, 255.0) as u8,
+    )
+}
+
 unsafe fn render(isl: &mut Island) {
     let (w, h) = window_size(isl);
     let dcmem = ensure_dib(isl, w, h);
@@ -1591,9 +1639,10 @@ unsafe fn render(isl: &mut Island) {
             }
             if hits > 0 {
                 let i = ((y * w + x) * 4) as usize;
-                buf[i] = 14;
-                buf[i + 1] = 12;
-                buf[i + 2] = 12;
+                let (gr, gg, gb) = glass_color(x, y, w, h, hits);
+                buf[i] = gb;
+                buf[i + 1] = gg;
+                buf[i + 2] = gr;
                 buf[i + 3] = (hits * 255 / 16) as u8;
             }
         }
@@ -2652,6 +2701,29 @@ mod tests {
     fn json_str_unescapes_quotes_and_unicode() {
         let s = r#"{"title":"a \"b\" \u002d \uD55C\uAE00","id":"ses_1"}"#;
         assert_eq!(json_str(s, "title").as_deref(), Some("a \"b\" - 한글"));
+    }
+
+    #[test]
+    fn fullscreen_style_excludes_windowed_and_maximized() {
+        // Popup, no caption/thickframe, not maximized => fullscreen candidate.
+        assert!(fullscreen_style(WS_POPUP.0, false));
+        // Normal windowed frame and maximized windows never count.
+        assert!(!fullscreen_style(WS_OVERLAPPEDWINDOW.0, false));
+        assert!(!fullscreen_style(WS_POPUP.0 | WS_CAPTION.0, false));
+        assert!(!fullscreen_style(WS_POPUP.0 | WS_THICKFRAME.0, false));
+        assert!(!fullscreen_style(WS_POPUP.0, true));
+    }
+
+    #[test]
+    fn glass_color_is_deterministic_and_stays_in_range() {
+        let a = glass_color(10, 5, 300, 200, 16);
+        assert_eq!(a, glass_color(10, 5, 300, 200, 16));
+        for y in (0..200).step_by(17) {
+            for x in (0..300).step_by(23) {
+                let (r, g, b) = glass_color(x, y, 300, 200, 16);
+                assert!(b >= g && g >= r, "slate tint should hold: {r},{g},{b}");
+            }
+        }
     }
 
     #[test]
