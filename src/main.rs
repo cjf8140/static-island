@@ -766,9 +766,11 @@ fn fill_card(
             if buf[i + 3] == 0 {
                 continue;
             }
-            buf[i] = buf[i].saturating_add(add.2);
-            buf[i + 1] = buf[i + 1].saturating_add(add.1);
-            buf[i + 2] = buf[i + 2].saturating_add(add.0);
+            // Tint is alpha-scaled to keep premultiplied colors valid.
+            let a = buf[i + 3] as f32 / 255.0;
+            buf[i] = (buf[i] as f32 + add.2 as f32 * a).min(255.0) as u8;
+            buf[i + 1] = (buf[i + 1] as f32 + add.1 as f32 * a).min(255.0) as u8;
+            buf[i + 2] = (buf[i + 2] as f32 + add.0 as f32 * a).min(255.0) as u8;
         }
     }
 }
@@ -1577,9 +1579,12 @@ unsafe fn draw_text(
     let _ = DeleteDC(dc);
 }
 
+// Overall opacity of the translucent glass (no blur, wallpaper shows through).
+const GLASS_ALPHA: f32 = 0.85;
+
 // Fake liquid-glass fill: slate gradient, top gloss, center glow, diagonal
 // specular band, bright rim on anti-aliased edges and a touch of noise.
-fn glass_color(x: i32, y: i32, w: i32, h: i32, hits: u32) -> (u8, u8, u8) {
+fn glass_color(x: i32, y: i32, w: i32, h: i32, cov: f32) -> (u8, u8, u8) {
     let fx = x as f32 / w.max(1) as f32;
     let fy = y as f32 / h.max(1) as f32;
     let mut r = 40.0 + (18.0 - 40.0) * fy;
@@ -1603,7 +1608,7 @@ fn glass_color(x: i32, y: i32, w: i32, h: i32, hits: u32) -> (u8, u8, u8) {
     r += band * 0.8;
     g += band * 0.9;
     b += band;
-    let rim = (16 - hits) as f32 / 16.0 * 60.0;
+    let rim = (1.0 - cov) * 60.0;
     r += rim * 0.9;
     g += rim * 0.95;
     b += rim;
@@ -1627,23 +1632,33 @@ unsafe fn render(isl: &mut Island) {
     let (wf, hf) = (w as f32, h as f32);
     for y in 0..h {
         for x in 0..w {
-            let mut hits = 0u32;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let px = x as f32 + (sx as f32 + 0.5) / 4.0;
-                    let py = y as f32 + (sy as f32 + 0.5) / 4.0;
-                    if inside_shape(px, py, wf, hf, r) {
-                        hits += 1;
+            // Top square part is always fully covered; only the rounded bottom
+            // band needs anti-aliased coverage (8x8 samples = 64 levels).
+            let cov = if y as f32 + 1.0 <= hf - r {
+                1.0
+            } else {
+                let mut hits = 0u32;
+                for sy in 0..8 {
+                    for sx in 0..8 {
+                        let px = x as f32 + (sx as f32 + 0.5) / 8.0;
+                        let py = y as f32 + (sy as f32 + 0.5) / 8.0;
+                        if inside_shape(px, py, wf, hf, r) {
+                            hits += 1;
+                        }
                     }
                 }
-            }
-            if hits > 0 {
+                hits as f32 / 64.0
+            };
+            if cov > 0.0 {
                 let i = ((y * w + x) * 4) as usize;
-                let (gr, gg, gb) = glass_color(x, y, w, h, hits);
-                buf[i] = gb;
-                buf[i + 1] = gg;
-                buf[i + 2] = gr;
-                buf[i + 3] = (hits * 255 / 16) as u8;
+                let (gr, gg, gb) = glass_color(x, y, w, h, cov);
+                let a = (cov * GLASS_ALPHA * 255.0).round() as u8;
+                // UpdateLayeredWindow expects premultiplied BGRA.
+                let premul = |c: u8| -> u8 { ((c as f32 * a as f32) / 255.0).round().min(a as f32) as u8 };
+                buf[i] = premul(gb);
+                buf[i + 1] = premul(gg);
+                buf[i + 2] = premul(gr);
+                buf[i + 3] = a;
             }
         }
     }
@@ -2716,11 +2731,11 @@ mod tests {
 
     #[test]
     fn glass_color_is_deterministic_and_stays_in_range() {
-        let a = glass_color(10, 5, 300, 200, 16);
-        assert_eq!(a, glass_color(10, 5, 300, 200, 16));
+        let a = glass_color(10, 5, 300, 200, 1.0);
+        assert_eq!(a, glass_color(10, 5, 300, 200, 1.0));
         for y in (0..200).step_by(17) {
             for x in (0..300).step_by(23) {
-                let (r, g, b) = glass_color(x, y, 300, 200, 16);
+                let (r, g, b) = glass_color(x, y, 300, 200, 1.0);
                 assert!(b >= g && g >= r, "slate tint should hold: {r},{g},{b}");
             }
         }
