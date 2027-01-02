@@ -42,13 +42,13 @@ cargo run --release
 - 드롭은 `DROPEFFECT_COPY`만 반환. 원본 파일은 이동·삭제하지 않음
 - 빠른 기능: 펼친 상태의 `● 화면 가리기` 클릭 → 모든 모니터를 검게 덮음. 아무 키/마우스 클릭으로 해제
 - 통계/바스켓 갱신은 **확장 상태에서만 1초**. 접히면 중단, 열 때 CPU 첫 1초는 `--`
-- 벗어나면 축소
+- 확장 중에는 커서가 패널 안에 있으면 유지하고 실제로 벗어나면 축소 (100ms 안전 타이머 + 실제 이탈 시 즉시). 모서리 호버 시 펴짐/접힘 반복 방지
 - 픽셀 알파 히트테스트: 투명 영역은 클릭 통과, 필 몸통만 입력 받음
 - 트레이 아이콘 우클릭 → 바스켓 비우기 / 시작 시 자동 실행(체크) / 종료
 - 자동 실행: 첫 실행 때 `HKCU\...\CurrentVersion\Run`에 현재 exe 경로를 등록, 이후 실행에서 경로가 바뀌었으면 갱신
 - 최상위 유지: 생성 직후와 매 타이머(접힘 1분/확장 1초)마다 `SetWindowPos(HWND_TOPMOST)` 재적용. 로그온 때 최상위 비트가 무시돼 다른 창 뒤에 깔리는 문제 대응
 
-구현: 레이어드 창(`UpdateLayeredWindow`) + 4x4 슈퍼샘플 래스터 + GDI 텍스트.
+구현: 레이어드 창(`UpdateLayeredWindow`) + 하단 둥근 모서리 8x8 슈퍼샘플 래스터 + GDI 텍스트.
 의존성: `windows`(Win32 FFI) 하나. 텍스트는 GDI(`Segoe UI`, 한글은 `Malgun Gothic`).
 드롭 대상은 모니터마다 하나씩 `IDropTarget`을 등록하고, 창을 파괴할 때 `RevokeDragDrop` 한다.
 드래그 아웃은 셸 `IShellItemArray`의 `BHID_DataObject`를 `SHDoDragDrop`에 넘겨 탐색기가 직접 처리하게 한다.

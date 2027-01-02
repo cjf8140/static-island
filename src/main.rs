@@ -71,6 +71,7 @@ const DRAGDROP_S_USEDEFAULTCURSORS: HRESULT = HRESULT(0x0004_0102);
 const TIMER_MINUTE: usize = 1;
 const TIMER_SECOND: usize = 2;
 const TIMER_STATUS: usize = 3;
+const TIMER_HOVER: usize = 4;
 const WM_TRAY: u32 = WM_APP + 1;
 // opencode traffic light: 0 service off, 1 idle, 2 busy.
 static OC_STATE: AtomicU8 = AtomicU8::new(0);
@@ -508,6 +509,11 @@ unsafe fn cursor_inside(isl: &Island) -> bool {
     inside_shape(lx, ly, w as f32, h as f32, RADIUS * isl.dpi)
 }
 
+// Hover safety timer: collapse only when expanded and the cursor has really left.
+fn hover_expired(expanded: bool, cursor_inside: bool) -> bool {
+    expanded && !cursor_inside
+}
+
 unsafe fn place(isl: &Island) {
     let (w, h) = window_size(isl);
     // HWND_TOPMOST here (not only in CreateWindowExW): at logon the initial topmost bit
@@ -657,6 +663,7 @@ unsafe fn arm(isl: &Island) {
         let ms = (1000 - sys.wMilliseconds as u32).max(15);
         SetTimer(isl.hwnd, TIMER_SECOND, ms, None);
     } else {
+        let _ = KillTimer(isl.hwnd, TIMER_HOVER);
         let ms = ((60 - sys.wSecond as u32) * 1000 - sys.wMilliseconds as u32).max(15);
         SetTimer(isl.hwnd, TIMER_MINUTE, ms, None);
     }
@@ -674,6 +681,12 @@ unsafe fn set_expanded(isl: &mut Island, yes: bool) {
     place(isl);
     render(isl);
     arm(isl);
+    // Safety net: collapses when the cursor really leaves, even if a synthetic
+    // WM_MOUSELEAVE consumed tracking while the cursor was still inside.
+    // Collapsed state kills it in arm().
+    if yes {
+        SetTimer(isl.hwnd, TIMER_HOVER, 100, None);
+    }
 }
 
 unsafe fn ensure_dib(isl: &mut Island, w: i32, h: i32) -> HDC {
@@ -2476,15 +2489,10 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MOUSELEAVE => {
             with_island(hwnd, |isl| {
                 // Resizing on expand can emit a synthetic leave while the cursor is
-                // still on the panel; keep it open and re-arm tracking in that case.
+                // still on the panel. Do not re-arm tracking here: that can loop on
+                // WM_MOUSELEAVE and starve timers/clicks. TIMER_HOVER and the next
+                // WM_MOUSEMOVE handle real exits instead.
                 if isl.expanded && cursor_inside(isl) {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut tme);
                     return;
                 }
                 if isl.press.take().is_some() {
@@ -2497,6 +2505,17 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_TIMER => {
+            if wp.0 == TIMER_HOVER {
+                with_island(hwnd, |isl| {
+                    if hover_expired(isl.expanded, cursor_inside(isl)) {
+                        if isl.press.take().is_some() {
+                            let _ = ReleaseCapture();
+                        }
+                        set_expanded(isl, false);
+                    }
+                });
+                return LRESULT(0);
+            }
             with_island(hwnd, |isl| {
                 // Hide only on monitors where the foreground app is fullscreen.
                 let covered = foreground_fullscreen_on(&isl.mon);
@@ -2506,6 +2525,7 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         if isl.expanded {
                             isl.expanded = false;
                             isl.cpu_prev = None;
+                            let _ = KillTimer(isl.hwnd, TIMER_HOVER);
                         }
                         isl.press = None;
                         let _ = ReleaseCapture();
@@ -2695,6 +2715,14 @@ mod tests {
         assert!(!fullscreen_style(WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0));
         assert!(!fullscreen_style(WS_POPUP.0 | WS_CAPTION.0));
         assert!(!fullscreen_style(WS_POPUP.0 | WS_THICKFRAME.0));
+    }
+
+    #[test]
+    fn hover_check_keeps_expanded_while_cursor_inside() {
+        assert!(!hover_expired(true, true));
+        assert!(hover_expired(true, false));
+        assert!(!hover_expired(false, false));
+        assert!(!hover_expired(false, true));
     }
 
     #[test]
