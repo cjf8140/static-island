@@ -1582,35 +1582,41 @@ unsafe fn draw_text(
 // Overall opacity of the translucent glass (no blur, wallpaper shows through).
 const GLASS_ALPHA: f32 = 0.85;
 
-// Fake liquid-glass fill: slate gradient, top gloss, center glow, diagonal
-// specular band, bright rim on anti-aliased edges and a touch of noise.
+// Fake black smoked-glass fill: near-black gradient with a faint cool tint,
+// top gloss, soft center glow, diagonal specular band, bottom bounce light,
+// bright rim on anti-aliased edges and a touch of noise.
 fn glass_color(x: i32, y: i32, w: i32, h: i32, cov: f32) -> (u8, u8, u8) {
     let fx = x as f32 / w.max(1) as f32;
     let fy = y as f32 / h.max(1) as f32;
-    let mut r = 40.0 + (18.0 - 40.0) * fy;
-    let mut g = 44.0 + (21.0 - 44.0) * fy;
-    let mut b = 58.0 + (29.0 - 58.0) * fy;
-    let gloss = (1.0 - fy / 0.42).max(0.0).powi(2) * 22.0;
-    r += gloss * 0.85;
-    g += gloss * 0.92;
+    let mut r = 26.0 + (9.0 - 26.0) * fy;
+    let mut g = 27.0 + (10.0 - 27.0) * fy;
+    let mut b = 30.0 + (12.0 - 30.0) * fy;
+    let gloss = (1.0 - fy / 0.42).max(0.0).powi(2) * 20.0;
+    r += gloss * 0.95;
+    g += gloss * 0.97;
     b += gloss;
     let dx = (fx - 0.5) * 1.7;
     let dy = fy - 0.16;
     let glow = (1.0 - (dx * dx + dy * dy).sqrt() / 0.75)
         .max(0.0)
         .powi(2)
-        * 14.0;
-    r += glow * 0.5;
-    g += glow * 0.8;
+        * 10.0;
+    r += glow * 0.85;
+    g += glow * 0.92;
     b += glow;
     let t = fx * 0.55 + fy * 0.9;
-    let band = (1.0 - (t - 0.30).abs() / 0.16).max(0.0).powi(2) * 10.0;
-    r += band * 0.8;
-    g += band * 0.9;
+    let band = (1.0 - (t - 0.30).abs() / 0.16).max(0.0).powi(2) * 12.0;
+    r += band * 0.92;
+    g += band * 0.96;
     b += band;
-    let rim = (1.0 - cov) * 60.0;
-    r += rim * 0.9;
-    g += rim * 0.95;
+    // Faint light bouncing up from the bottom edge.
+    let bounce = ((fy - 0.80) / 0.20).clamp(0.0, 1.0).powi(2) * 8.0;
+    r += bounce * 0.9;
+    g += bounce * 0.95;
+    b += bounce;
+    let rim = (1.0 - cov) * 120.0;
+    r += rim * 0.94;
+    g += rim * 0.97;
     b += rim;
     let n = (((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) % 3) as f32 - 1.0;
     (
