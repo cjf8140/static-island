@@ -13,20 +13,27 @@ use std::mem::size_of;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use windows::core::{implement, w, Result, HSTRING, PCWSTR};
+use windows::core::{implement, w, Result, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{
-    CoTaskMemFree, IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
+    CoTaskMemFree, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC,
+    IEnumFORMATETC_Impl, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, DATADIR_GET, DVASPECT_CONTENT,
+    FORMATETC, TYMED_HGLOBAL,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{
-    IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop, ReleaseStgMedium,
-    RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, OleInitialize,
+    RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP, CF_UNICODETEXT, DROPEFFECT,
+    DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
@@ -42,7 +49,9 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, ReleaseCapture, SendInput, SetCapture, TrackMouseEvent, INPUT, INPUT_0,
+    INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_LBUTTON, VK_V,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -52,6 +61,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+// OLE return codes missing from windows 0.58.
+const DV_E_FORMATETC: HRESULT = HRESULT(0x80040064_u32 as i32);
+const DRAGDROP_S_DROP: HRESULT = HRESULT(0x0004_0100);
+const DRAGDROP_S_CANCEL: HRESULT = HRESULT(0x0004_0101);
+const DRAGDROP_S_USEDEFAULTCURSORS: HRESULT = HRESULT(0x0004_0102);
 const TIMER_MINUTE: usize = 1;
 const TIMER_SECOND: usize = 2;
 const TIMER_STATUS: usize = 3;
@@ -94,11 +108,17 @@ struct DropFile {
 
 // Dropped files, kept until moved out or cleared.
 static BASKET: Mutex<Vec<DropFile>> = Mutex::new(Vec::new());
+// Text shelf: dropped/copied snippets until removed.
+static TEXTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 // HWND is a raw handle; store as isize for Sync.
 static BLACKOUT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 fn basket_len() -> usize {
     BASKET.lock().map(|b| b.len()).unwrap_or(0)
+}
+
+fn texts_len() -> usize {
+    TEXTS.lock().map(|t| t.len()).unwrap_or(0)
 }
 
 // Extra expanded-header height beyond the one busy line already reserved.
@@ -114,15 +134,80 @@ fn file_name(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-// Visible rows fit the monitor; the rest collapse into a "+N개 더" footer.
-fn list_rows(isl: &Island, n: usize) -> (usize, bool) {
-    if n == 0 {
-        return (0, false);
-    }
+// Vertical layout shared by render, window sizing and hit tests.
+#[derive(Clone, Copy)]
+struct ExpLayout {
+    dy: f32,
+    file_y0: f32,
+    file_visible: usize,
+    file_more: bool,
+    text_hdr_y: f32,
+    text_y0: f32,
+    text_visible: usize,
+    text_more: bool,
+    total_h: f32,
+}
+
+fn exp_layout(isl: &Island, n_files: usize, n_texts: usize) -> ExpLayout {
+    let dy = busy_delta();
+    let header = EXP_H + dy;
     let logical_h = (isl.mon.bottom - isl.mon.top) as f32 / isl.dpi;
-    let room = (logical_h - EXP_H - busy_delta() - 24.0).max(ROW_H);
-    let visible = n.min((room / ROW_H) as usize);
-    (visible, n > visible)
+    let mut room = ((logical_h - header - 24.0) / ROW_H).floor().max(1.0) as usize;
+    // Leave a couple of rows for the text shelf header + first row.
+    if n_files > 0 && n_texts > 0 {
+        room = room.saturating_sub(2).max(1);
+    }
+    let file_visible = n_files.min(room);
+    let file_more = n_files > file_visible;
+    let file_rows = if n_files == 0 {
+        0
+    } else {
+        file_visible + file_more as usize
+    };
+    let file_y0 = ROW_Y0 + dy;
+    let file_bottom = if n_files == 0 {
+        header
+    } else {
+        file_y0 + ROW_H * file_rows as f32
+    };
+    let text_hdr_y = file_bottom + 10.0;
+    let text_y0 = text_hdr_y + 26.0;
+    let text_room = ((logical_h - text_y0 - 24.0) / ROW_H).floor().max(1.0) as usize;
+    let text_visible = n_texts.min(text_room);
+    let text_more = n_texts > text_visible;
+    let text_rows = if n_texts == 0 {
+        0
+    } else {
+        text_visible + text_more as usize
+    };
+    let text_bottom = if n_texts == 0 {
+        text_y0 + 8.0
+    } else {
+        text_y0 + ROW_H * text_rows as f32
+    };
+    ExpLayout {
+        dy,
+        file_y0,
+        file_visible,
+        file_more,
+        text_hdr_y,
+        text_y0,
+        text_visible,
+        text_more,
+        total_h: text_bottom + EXP_PAD_BOTTOM,
+    }
+}
+
+fn clipboard_add_text(text: &str) {
+    let t = text.trim_matches('\0');
+    if t.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut texts) = TEXTS.lock() {
+        if !texts.iter().any(|x| x == t) {
+            texts.insert(0, t.to_string());
+        }
+    }
 }
 
 // Dragging a selected row drags the whole selection; an unselected row drags alone.
@@ -205,6 +290,8 @@ unsafe fn show_blackout() {
 #[derive(Clone, Copy)]
 enum Press {
     Row { row: usize, x: f32, y: f32 },
+    TextRow { row: usize, x: f32, y: f32 },
+    ClipAdd,
     Action,
 }
 
@@ -263,11 +350,8 @@ fn window_size(isl: &Island) -> (i32, i32) {
     let (lw, lh) = if !isl.expanded {
         (COL_W, COL_H)
     } else {
-        let (visible, more) = list_rows(isl, basket_len());
-        (
-            EXP_W,
-            EXP_H + busy_delta() + ROW_H * (visible + more as usize) as f32 + EXP_PAD_BOTTOM,
-        )
+        let lay = exp_layout(isl, basket_len(), texts_len());
+        (EXP_W, lay.total_h)
     };
     ((lw * isl.dpi).round() as i32, (lh * isl.dpi).round() as i32)
 }
@@ -347,7 +431,7 @@ unsafe fn create_island(mon: RECT) -> Result<Island> {
     // COM holds its own reference; dropping our wrapper is fine.
     let target: IDropTarget = DropTarget {
         hwnd,
-        files: AtomicBool::new(false),
+        kind: AtomicU8::new(0),
     }
     .into();
     let _ = RegisterDragDrop(hwnd, &target);
@@ -881,8 +965,295 @@ fn hdrop_format() -> FORMATETC {
     }
 }
 
+fn text_format() -> FORMATETC {
+    FORMATETC {
+        cfFormat: CF_UNICODETEXT.0,
+        ptd: ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
+
 fn has_files(data: &IDataObject) -> bool {
     unsafe { data.QueryGetData(&hdrop_format()).ok().is_ok() }
+}
+
+fn has_text(data: &IDataObject) -> bool {
+    unsafe { data.QueryGetData(&text_format()).ok().is_ok() }
+}
+
+unsafe fn hglobal_text(data: &IDataObject) -> Option<String> {
+    let mut medium = data.GetData(&text_format()).ok()?;
+    if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+        ReleaseStgMedium(&mut medium);
+        return None;
+    }
+    let p = GlobalLock(HGLOBAL(medium.u.hGlobal.0)) as *const u16;
+    let out = if p.is_null() {
+        None
+    } else {
+        let mut len = 0usize;
+        while len < 1 << 24 && *p.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+        let _ = GlobalUnlock(HGLOBAL(medium.u.hGlobal.0));
+        Some(s)
+    };
+    ReleaseStgMedium(&mut medium);
+    out
+}
+
+unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
+    if OpenClipboard(hwnd).is_err() {
+        return None;
+    }
+    let out = match GetClipboardData(CF_UNICODETEXT.0 as u32) {
+        Ok(h) if !h.0.is_null() => {
+            let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
+            let s = if p.is_null() {
+                None
+            } else {
+                let mut len = 0usize;
+                while len < 1 << 24 && *p.add(len) != 0 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+                Some(s)
+            };
+            s
+        }
+        _ => None,
+    };
+    let _ = CloseClipboard();
+    out
+}
+
+unsafe fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    if OpenClipboard(hwnd).is_err() {
+        return false;
+    }
+    let ok = (|| -> Option<()> {
+        let _ = EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2).ok()?;
+        let p = GlobalLock(h) as *mut u16;
+        if p.is_null() {
+            return None;
+        }
+        ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+        let _ = GlobalUnlock(h);
+        // System owns the memory once SetClipboardData succeeds.
+        if SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(h.0)).is_err() {
+            return None;
+        }
+        Some(())
+    })()
+    .is_some();
+    let _ = CloseClipboard();
+    ok
+}
+
+// Sends Ctrl+V to whatever window currently has focus (our overlay never activates).
+unsafe fn send_ctrl_v() {
+    let key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        key(VK_CONTROL.0, false),
+        key(VK_V.0, false),
+        key(VK_V.0, true),
+        key(VK_CONTROL.0, true),
+    ];
+    SendInput(&inputs, size_of::<INPUT>() as i32);
+}
+
+unsafe fn paste_text(hwnd: HWND, text: &str) {
+    if set_clipboard_text(hwnd, text) {
+        send_ctrl_v();
+    }
+}
+
+// Text shelf drag-out: CF_UNICODETEXT data object + drop source.
+#[implement(IDataObject)]
+struct TextData {
+    wide: Vec<u16>,
+}
+
+impl IDataObject_Impl for TextData_Impl {
+    fn GetData(&self, pformatetc: *const FORMATETC) -> Result<STGMEDIUM> {
+        unsafe {
+            let fmt = *pformatetc;
+            if fmt.cfFormat != CF_UNICODETEXT.0 || (fmt.tymed & TYMED_HGLOBAL.0 as u32) == 0 {
+                return Err(DV_E_FORMATETC.into());
+            }
+            let bytes = self.wide.len() * 2;
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
+            let p = GlobalLock(h) as *mut u16;
+            if p.is_null() {
+                return Err(DV_E_FORMATETC.into());
+            }
+            ptr::copy_nonoverlapping(self.wide.as_ptr(), p, self.wide.len());
+            let _ = GlobalUnlock(h);
+            Ok(STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 {
+                    hGlobal: HGLOBAL(h.0),
+                },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            })
+        }
+    }
+
+    fn GetDataHere(&self, _fmt: *const FORMATETC, _medium: *mut STGMEDIUM) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+        unsafe {
+            let fmt = *pformatetc;
+            if fmt.cfFormat == CF_UNICODETEXT.0 && (fmt.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+                S_OK
+            } else {
+                DV_E_FORMATETC
+            }
+        }
+    }
+
+    fn GetCanonicalFormatEtc(&self, _in: *const FORMATETC, _out: *mut FORMATETC) -> HRESULT {
+        E_NOTIMPL
+    }
+
+    fn SetData(
+        &self,
+        _fmt: *const FORMATETC,
+        _medium: *const STGMEDIUM,
+        _release: BOOL,
+    ) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn EnumFormatEtc(&self, dwdirection: u32) -> Result<IEnumFORMATETC> {
+        if dwdirection != DATADIR_GET.0 as u32 {
+            return Err(E_NOTIMPL.into());
+        }
+        Ok(FmtEnum {
+            items: vec![text_format()],
+            pos: 0,
+        }
+        .into())
+    }
+
+    fn DAdvise(
+        &self,
+        _fmt: *const FORMATETC,
+        _advf: u32,
+        _sink: Option<&IAdviseSink>,
+    ) -> Result<u32> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn DUnadvise(&self, _conn: u32) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn EnumDAdvise(&self) -> Result<IEnumSTATDATA> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+#[implement(IEnumFORMATETC)]
+struct FmtEnum {
+    items: Vec<FORMATETC>,
+    pos: usize,
+}
+
+impl IEnumFORMATETC_Impl for FmtEnum_Impl {
+    fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
+        let mut n = 0usize;
+        while n < celt as usize && self.pos + n < self.items.len() {
+            unsafe {
+                *rgelt.add(n) = self.items[self.pos + n];
+            }
+            n += 1;
+        }
+        if !pceltfetched.is_null() {
+            unsafe {
+                *pceltfetched = n as u32;
+            }
+        }
+        if n == celt as usize {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    }
+
+    fn Skip(&self, celt: u32) -> Result<()> {
+        let next = self.pos + celt as usize;
+        if next <= self.items.len() {
+            Ok(())
+        } else {
+            Err(S_FALSE.into())
+        }
+    }
+
+    fn Reset(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn Clone(&self) -> Result<IEnumFORMATETC> {
+        Ok(FmtEnum {
+            items: self.items.clone(),
+            pos: self.pos,
+        }
+        .into())
+    }
+}
+
+#[implement(IDropSource)]
+struct TextSource;
+
+impl IDropSource_Impl for TextSource_Impl {
+    fn QueryContinueDrag(&self, escape: BOOL, _keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if escape.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+        if down {
+            S_OK
+        } else {
+            DRAGDROP_S_DROP
+        }
+    }
+
+    fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+unsafe fn drag_text_out(text: &str) -> DROPEFFECT {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let data: IDataObject = TextData { wide }.into();
+    let src: IDropSource = TextSource.into();
+    let mut effect = DROPEFFECT_NONE;
+    let _ = DoDragDrop(&data, &src, DROPEFFECT_COPY, &mut effect);
+    effect
 }
 
 unsafe fn hdrop_paths(data: &IDataObject) -> Vec<String> {
@@ -934,8 +1305,8 @@ unsafe fn drag_out(hwnd: HWND, paths: &[String]) -> DROPEFFECT {
 #[implement(IDropTarget)]
 struct DropTarget {
     hwnd: HWND,
-    // DragOver gets no data object, so remember what DragEnter accepted.
-    files: AtomicBool,
+    // DragOver gets no data object, so remember what DragEnter accepted: 0 none, 1 files, 2 text.
+    kind: AtomicU8,
 }
 
 impl IDropTarget_Impl for DropTarget_Impl {
@@ -946,11 +1317,19 @@ impl IDropTarget_Impl for DropTarget_Impl {
         _pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        let ok = data.is_some_and(has_files);
-        self.files.store(ok, Ordering::Relaxed);
+        let kind = match data {
+            Some(d) if has_files(d) => 1,
+            Some(d) if has_text(d) => 2,
+            _ => 0,
+        };
+        self.kind.store(kind, Ordering::Relaxed);
         unsafe {
-            *effect = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
-            if ok {
+            *effect = if kind != 0 {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT_NONE
+            };
+            if kind != 0 {
                 // Expand on approach so the drop area matches the visible pill.
                 with_island(self.hwnd, |isl| {
                     if !isl.expanded {
@@ -969,7 +1348,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         unsafe {
-            *effect = if self.files.load(Ordering::Relaxed) {
+            *effect = if self.kind.load(Ordering::Relaxed) != 0 {
                 DROPEFFECT_COPY
             } else {
                 DROPEFFECT_NONE
@@ -1001,6 +1380,15 @@ impl IDropTarget_Impl for DropTarget_Impl {
             let Some(data) = data else {
                 return Ok(());
             };
+            let kind = self.kind.swap(0, Ordering::Relaxed);
+            if kind == 2 {
+                if let Some(text) = hglobal_text(data) {
+                    clipboard_add_text(&text);
+                    *effect = DROPEFFECT_COPY;
+                    refresh_all();
+                }
+                return Ok(());
+            }
             let paths = hdrop_paths(data);
             if paths.is_empty() {
                 return Ok(());
@@ -1017,7 +1405,6 @@ impl IDropTarget_Impl for DropTarget_Impl {
                     }
                 }
             }
-            self.files.store(false, Ordering::Relaxed);
             refresh_all();
         }
         Ok(())
@@ -1156,6 +1543,8 @@ unsafe fn render(isl: &mut Island) {
 
     let sys = GetLocalTime();
     if isl.expanded {
+        let lay = exp_layout(isl, basket_len(), texts_len());
+        let dy = lay.dy;
         let exp_w = (EXP_W * scale) as i32;
         let hms = format!("{:02}:{:02}:{:02}", sys.wHour, sys.wMinute, sys.wSecond);
         draw_text(
@@ -1248,7 +1637,6 @@ unsafe fn render(isl: &mut Island) {
             .lock()
             .map(|b| b.clone())
             .unwrap_or_default();
-        let dy = busy.len().saturating_sub(1) as f32 * BUSY_H;
         for (i, title) in busy.iter().enumerate() {
             let line = if i == 0 {
                 format!("작업 중  {}", title)
@@ -1312,8 +1700,8 @@ unsafe fn render(isl: &mut Island) {
             TXT_CENTER,
             RADIUS * scale,
         );
+        // File shelf.
         if let Ok(basket) = BASKET.lock() {
-            let (visible, more) = list_rows(isl, basket.len());
             draw_text(
                 buf,
                 w,
@@ -1338,7 +1726,7 @@ unsafe fn render(isl: &mut Island) {
                     (11.0 * scale) as i32,
                     400,
                     "파일을 끌어다 놓으세요",
-                    ((ROW_Y0 + dy) * scale) as i32,
+                    (lay.file_y0 * scale) as i32,
                     (112, 112, 124),
                     (24.0 * scale) as i32,
                     ((EXP_W - 24.0) * scale) as i32,
@@ -1363,8 +1751,8 @@ unsafe fn render(isl: &mut Island) {
                     RADIUS * scale,
                 );
             }
-            for (i, item) in basket.iter().take(visible).enumerate() {
-                let cy = (ROW_Y0 + dy + ROW_H * i as f32) * scale;
+            for (i, item) in basket.iter().take(lay.file_visible).enumerate() {
+                let cy = (lay.file_y0 + ROW_H * i as f32) * scale;
                 let top = cy - (ROW_H / 2.0 - 3.0) * scale;
                 let bottom = cy + (ROW_H / 2.0 - 3.0) * scale;
                 let card_add = if item.selected {
@@ -1420,9 +1808,141 @@ unsafe fn render(isl: &mut Island) {
                     RADIUS * scale,
                 );
             }
-            if more {
-                let cy = (ROW_Y0 + dy + ROW_H * visible as f32) * scale;
-                let line = format!("+{}개 더", basket.len() - visible);
+            if lay.file_more {
+                let cy = (lay.file_y0 + ROW_H * lay.file_visible as f32) * scale;
+                let line = format!("+{}개 더", basket.len() - lay.file_visible);
+                draw_text(
+                    buf,
+                    w,
+                    h,
+                    "Malgun Gothic",
+                    (10.0 * scale) as i32,
+                    400,
+                    &line,
+                    cy as i32,
+                    (120, 120, 132),
+                    (30.0 * scale) as i32,
+                    ((EXP_W - 24.0) * scale) as i32,
+                    TXT_LEFT,
+                    RADIUS * scale,
+                );
+            }
+        }
+
+        // Text shelf header + "클립보드 추가" button.
+        draw_text(
+            buf,
+            w,
+            h,
+            "Malgun Gothic",
+            (12.0 * scale) as i32,
+            600,
+            "텍스트 보관함",
+            (lay.text_hdr_y * scale) as i32,
+            (170, 170, 182),
+            (24.0 * scale) as i32,
+            ((EXP_W - 24.0) * scale) as i32,
+            TXT_LEFT,
+            RADIUS * scale,
+        );
+        let clip_pressed = matches!(isl.press, Some(Press::ClipAdd));
+        let clip_add = if clip_pressed { (46, 46, 50) } else { (24, 24, 28) };
+        fill_card(
+            buf,
+            w,
+            h,
+            (EXP_W - 118.0) * scale,
+            (lay.text_hdr_y - 11.0) * scale,
+            (EXP_W - 24.0) * scale,
+            (lay.text_hdr_y + 11.0) * scale,
+            8.0 * scale,
+            clip_add,
+        );
+        draw_text(
+            buf,
+            w,
+            h,
+            "Malgun Gothic",
+            (10.0 * scale) as i32,
+            400,
+            "+ 클립보드",
+            (lay.text_hdr_y * scale) as i32,
+            (196, 196, 208),
+            ((EXP_W - 118.0) * scale) as i32,
+            ((EXP_W - 24.0) * scale) as i32,
+            TXT_CENTER,
+            RADIUS * scale,
+        );
+
+        // Text shelf rows.
+        if let Ok(texts) = TEXTS.lock() {
+            if texts.is_empty() {
+                draw_text(
+                    buf,
+                    w,
+                    h,
+                    "Malgun Gothic",
+                    (11.0 * scale) as i32,
+                    400,
+                    "텍스트를 끌어다 놓으세요",
+                    (lay.text_y0 * scale) as i32,
+                    (112, 112, 124),
+                    (24.0 * scale) as i32,
+                    ((EXP_W - 24.0) * scale) as i32,
+                    TXT_CENTER,
+                    RADIUS * scale,
+                );
+            }
+            for (i, text) in texts.iter().take(lay.text_visible).enumerate() {
+                let cy = (lay.text_y0 + ROW_H * i as f32) * scale;
+                let top = cy - (ROW_H / 2.0 - 3.0) * scale;
+                let bottom = cy + (ROW_H / 2.0 - 3.0) * scale;
+                fill_card(
+                    buf,
+                    w,
+                    h,
+                    16.0 * scale,
+                    top,
+                    (EXP_W - 16.0) * scale,
+                    bottom,
+                    8.0 * scale,
+                    (18, 19, 23),
+                );
+                let preview = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                draw_text(
+                    buf,
+                    w,
+                    h,
+                    "Malgun Gothic",
+                    (12.0 * scale) as i32,
+                    400,
+                    &preview,
+                    cy as i32,
+                    (210, 210, 222),
+                    (30.0 * scale) as i32,
+                    ((EXP_W - 50.0) * scale) as i32,
+                    TXT_LEFT,
+                    RADIUS * scale,
+                );
+                draw_text(
+                    buf,
+                    w,
+                    h,
+                    "Segoe UI",
+                    (15.0 * scale) as i32,
+                    400,
+                    "×",
+                    cy as i32,
+                    (150, 150, 164),
+                    ((EXP_W - 44.0) * scale) as i32,
+                    ((EXP_W - 20.0) * scale) as i32,
+                    TXT_CENTER,
+                    RADIUS * scale,
+                );
+            }
+            if lay.text_more {
+                let cy = (lay.text_y0 + ROW_H * lay.text_visible as f32) * scale;
+                let line = format!("+{}개 더", texts.len() - lay.text_visible);
                 draw_text(
                     buf,
                     w,
@@ -1542,16 +2062,42 @@ fn row_hit(isl: &Island, x: f32, y: f32) -> Option<usize> {
     if !isl.expanded {
         return None;
     }
-    let (visible, _) = list_rows(isl, basket_len());
-    if visible == 0 {
+    let lay = exp_layout(isl, basket_len(), texts_len());
+    if lay.file_visible == 0 {
         return None;
     }
     let (lx, ly) = (x / isl.dpi, y / isl.dpi);
-    let top = ROW_Y0 + busy_delta() - ROW_H / 2.0;
-    if lx < 16.0 || lx > EXP_W - 16.0 || ly < top || ly >= top + ROW_H * visible as f32 {
+    let top = lay.file_y0 - ROW_H / 2.0;
+    if lx < 16.0 || lx > EXP_W - 16.0 || ly < top || ly >= top + ROW_H * lay.file_visible as f32 {
         return None;
     }
     Some(((ly - top) / ROW_H) as usize)
+}
+
+fn text_row_hit(isl: &Island, x: f32, y: f32) -> Option<usize> {
+    if !isl.expanded {
+        return None;
+    }
+    let lay = exp_layout(isl, basket_len(), texts_len());
+    if lay.text_visible == 0 {
+        return None;
+    }
+    let (lx, ly) = (x / isl.dpi, y / isl.dpi);
+    let top = lay.text_y0 - ROW_H / 2.0;
+    if lx < 16.0 || lx > EXP_W - 16.0 || ly < top || ly >= top + ROW_H * lay.text_visible as f32 {
+        return None;
+    }
+    Some(((ly - top) / ROW_H) as usize)
+}
+
+fn clip_add_hit(isl: &Island, x: f32, y: f32) -> bool {
+    if !isl.expanded {
+        return false;
+    }
+    let lay = exp_layout(isl, basket_len(), texts_len());
+    let (lx, ly) = (x / isl.dpi, y / isl.dpi);
+    (EXP_W - 118.0..=EXP_W - 24.0).contains(&lx)
+        && ((lay.text_hdr_y - 11.0)..=(lay.text_hdr_y + 11.0)).contains(&ly)
 }
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -1632,7 +2178,8 @@ unsafe fn tray_menu(hwnd: HWND) {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     if let Ok(menu) = CreatePopupMenu() {
-        let _ = AppendMenuW(menu, MF_STRING, 2, w!("바스켓 비우기"));
+        let _ = AppendMenuW(menu, MF_STRING, 2, w!("파일 바스켓 비우기"));
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("텍스트 보관함 비우기"));
         let check = if autostart_on() {
             MF_CHECKED
         } else {
@@ -1668,6 +2215,12 @@ unsafe fn handle_cmd(hwnd: HWND, cmd: u32) {
             refresh_all();
         }
         3 => toggle_autostart(),
+        4 => {
+            if let Ok(mut texts) = TEXTS.lock() {
+                texts.clear();
+            }
+            refresh_all();
+        }
         _ => {}
     }
 }
@@ -1681,6 +2234,26 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if action_hit(isl, x, y) {
                     isl.press = Some(Press::Action);
                     let _ = SetCapture(hwnd);
+                    return;
+                }
+                if clip_add_hit(isl, x, y) {
+                    isl.press = Some(Press::ClipAdd);
+                    let _ = SetCapture(hwnd);
+                    return;
+                }
+                if let Some(row) = text_row_hit(isl, x, y) {
+                    if x / isl.dpi >= EXP_W - 48.0 {
+                        if let Ok(mut texts) = TEXTS.lock() {
+                            if row < texts.len() {
+                                texts.remove(row);
+                                removed = true;
+                            }
+                        }
+                    } else {
+                        // Click pastes; moving first turns it into a drag.
+                        isl.press = Some(Press::TextRow { row, x, y });
+                        let _ = SetCapture(hwnd);
+                    }
                     return;
                 }
                 let Some(row) = row_hit(isl, x, y) else {
@@ -1709,9 +2282,19 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_LBUTTONUP => {
             let mut row = None;
             let mut action = false;
+            let mut text = None;
+            let mut clip_add = false;
             with_island(hwnd, |isl| match isl.press.take() {
                 Some(Press::Row { row: r, .. }) => {
                     row = Some(r);
+                    let _ = ReleaseCapture();
+                }
+                Some(Press::TextRow { row: r, .. }) => {
+                    text = TEXTS.lock().ok().and_then(|t| t.get(r).cloned());
+                    let _ = ReleaseCapture();
+                }
+                Some(Press::ClipAdd) => {
+                    clip_add = true;
                     let _ = ReleaseCapture();
                 }
                 Some(Press::Action) => {
@@ -1722,6 +2305,17 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             });
             if action {
                 show_blackout();
+                return LRESULT(0);
+            }
+            if clip_add {
+                if let Some(t) = clipboard_text(hwnd) {
+                    clipboard_add_text(&t);
+                }
+                refresh_all();
+                return LRESULT(0);
+            }
+            if let Some(t) = text {
+                paste_text(hwnd, &t);
                 return LRESULT(0);
             }
             if let Some(row) = row {
@@ -1737,19 +2331,32 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MOUSEMOVE => {
             let (x, y) = (lp_x(lp), lp_y(lp));
             let mut drag = None;
+            let mut drag_text = None;
             with_island(hwnd, |isl| {
-                if let Some(Press::Row { row, x: px, y: py }) = isl.press {
-                    let limit = 4.0 * isl.dpi;
-                    let (dx, dy) = (x - px, y - py);
-                    if dx * dx + dy * dy > limit * limit {
-                        isl.press = None;
-                        let _ = ReleaseCapture();
-                        drag = BASKET.lock().ok().map(|b| drag_paths(&b, row));
+                let limit = 4.0 * isl.dpi;
+                match isl.press {
+                    Some(Press::Row { row, x: px, y: py }) => {
+                        let (dx, dy) = (x - px, y - py);
+                        if dx * dx + dy * dy > limit * limit {
+                            isl.press = None;
+                            let _ = ReleaseCapture();
+                            drag = BASKET.lock().ok().map(|b| drag_paths(&b, row));
+                        }
                     }
-                } else if matches!(isl.press, Some(Press::Action)) {
-                    // Don't arm a drag from the action button.
+                    Some(Press::TextRow { row, x: px, y: py }) => {
+                        let (dx, dy) = (x - px, y - py);
+                        if dx * dx + dy * dy > limit * limit {
+                            isl.press = None;
+                            let _ = ReleaseCapture();
+                            drag_text = TEXTS.lock().ok().and_then(|t| t.get(row).cloned());
+                        }
+                    }
+                    Some(Press::Action) | Some(Press::ClipAdd) => {
+                        // Don't arm a drag from buttons.
+                    }
+                    None => {}
                 }
-                if drag.is_none() && !isl.expanded {
+                if drag.is_none() && drag_text.is_none() && !isl.expanded {
                     set_expanded(isl, true);
                 }
             });
@@ -1762,6 +2369,11 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                 }
                 with_island(hwnd, |isl| set_expanded(isl, false));
+                refresh_all();
+                return LRESULT(0);
+            }
+            if let Some(text) = drag_text {
+                let _ = drag_text_out(&text);
                 refresh_all();
                 return LRESULT(0);
             }
@@ -1948,6 +2560,17 @@ mod tests {
     fn json_str_unescapes_quotes_and_unicode() {
         let s = r#"{"title":"a \"b\" \u002d \uD55C\uAE00","id":"ses_1"}"#;
         assert_eq!(json_str(s, "title").as_deref(), Some("a \"b\" - 한글"));
+    }
+
+    #[test]
+    fn clipboard_add_skips_blank_and_duplicates() {
+        TEXTS.lock().unwrap().clear();
+        clipboard_add_text("  \n\t ");
+        clipboard_add_text("hello");
+        clipboard_add_text("hello");
+        clipboard_add_text("world");
+        assert_eq!(*TEXTS.lock().unwrap(), vec!["world", "hello"]);
+        TEXTS.lock().unwrap().clear();
     }
 
     #[test]
