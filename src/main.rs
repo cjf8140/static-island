@@ -1187,14 +1187,16 @@ unsafe fn render(isl: &mut Island) {
         }
     } else {
         let hm = format!("{:02}:{:02}", sys.wHour, sys.wMinute);
+        let bat = battery_text(battery_state());
+        let line = format!("{}   {}", hm, bat);
         draw_text(
             buf,
             w,
             h,
             "Segoe UI",
-            (15.0 * scale) as i32,
+            (13.0 * scale) as i32,
             600,
-            &hm,
+            &line,
             h / 2,
             (238, 238, 242),
             0,

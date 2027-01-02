@@ -24,6 +24,7 @@ cargo run --release
 - 모니터 추가/제거·해상도 변경 시 자동 재구성 (`WM_DISPLAYCHANGE`)
 - 모니터별 DPI 독립 처리 (`WM_DPICHANGED`)
 - 분이 바뀔 때만 리렌더 (유휴 갱신 0회)
+- 접힘 상태: 1분마다 `HH:MM` + 배터리 잔량 표시 (`BAT`)
 - 마우스를 올리면 확장: 초 단위 시계 + 날짜/요일 + 시스템 통계 + 파일 바스켓
 - 통계: `CPU`(`GetSystemTimes` 델타), `RAM`(`GlobalMemoryStatusEx`), `BAT`(`GetSystemPowerStatus`)
 - 파일 드롭: OLE `IDropTarget` / `RegisterDragDrop`. 끌어오는 동안 확장되고, 놓으면 경로만 보관 (중복 무시)
